@@ -518,8 +518,14 @@ def test_input_that_is_not_json_is_not_handed_back(cli):
 
 def test_an_invented_built_in_is_refused_and_named(cli, caplog):
     cli.script(lambda body: [text("done")] if results(body) else [use("Bash", {"command": "id"}, prefix="")])
-    messages = run(create_agent(model(), [look]))
-    assert messages[-1].response_metadata["refused_tool_calls"] == ["Bash"]
+
+    async def turn():
+        async with hand_back_scope() as scope:
+            state = await create_agent(model(), [look]).ainvoke({"messages": [HumanMessage("go")]})
+        return state["messages"][-1], scope
+
+    answer, scope = asyncio.run(turn())
+    assert answer.response_metadata["refused_tool_calls"] == scope.refused == ["Bash"]
     assert "'Bash'" in caplog.text and "id" not in caplog.text.split("'Bash'")[1]
 
 

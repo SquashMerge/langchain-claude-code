@@ -126,7 +126,8 @@ of the run, and every process is stopped when the block ends. Without it each st
 process that reads the conversation as text; this is also what happens if earlier messages,
 tools, the system prompt or model options change during the run. Text added to the end of the
 system prompt is passed on to the waiting process. The object that `async with` returns counts
-the processes in `started`.
+the processes in `started` and lists calls to tools that were not offered in `refused`, also
+those of sub-agents.
 
 This mode needs `mcp` 2 and Claude Code 2.1.296 or newer; older versions are refused with an
 error. `define_tools(tools)` tells you which tools cannot be offered, and why.

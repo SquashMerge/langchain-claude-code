@@ -129,6 +129,7 @@ class HandBackScope:
     def __init__(self, lasting: bool) -> None:
         self.lasting, self.ended = lasting, False
         self.started = 0  # how many processes the run has needed so far
+        self.refused: list[str] = []  # calls to tools that were not offered
         self.loop = asyncio.get_running_loop()
         self.sessions: set[_Session] = set()
         self.waiting: dict[str, _Session] = {}
@@ -273,6 +274,7 @@ class _Session:
                                     or "__unparsedToolInput" in block.input:
                                 log.warning("Claude Code refused a call to %r", block.name[:128])
                                 refused.append(block.name[:128])
+                                self.scope.refused.append(block.name[:128])
                             else:
                                 calls[block.id] = {"name": name, "args": block.input, "id": block.id, "type": "tool_call"}
                 case sdk.ResultMessage(is_error=True):
