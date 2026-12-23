@@ -21,8 +21,8 @@
   required.
 - Prompts are sent as they are. Until now Claude Code added the content of a file to the prompt
   wherever it read `@/path`.
-- Needs `claude-agent-sdk` 0.2.166 or newer (`<0.3`), which sends prompts unchanged and brings
-  Claude Code 2.1.299.
+- Needs `claude-agent-sdk` 0.2.181 or newer (`<0.3`), which sends prompts unchanged and brings
+  Claude Code 2.1.323.
 - Needs `langchain-core` 1.2.10 or newer, which has `ContextOverflowError`.
 
 Nothing else changes for callers that do not turn the new mode on.

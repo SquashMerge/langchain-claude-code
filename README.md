@@ -142,10 +142,10 @@ What is different in this mode:
   files, `CLAUDE.md`, memory, hooks, plugins and other MCP servers are off.
 - Of the options of `ClaudeAgentOptions`, a caller can set `model`, `fallback_model`,
   `system_prompt`, `thinking`, `max_thinking_tokens`, `effort`, `betas`, `max_turns`,
-  `max_budget_usd`, `task_budget`, `disallowed_tools`, `cwd`, `cli_path`, `env`, `user`,
+  `max_budget_usd`, `task_budget`, `disallowed_tools`, `cwd`, `cli_path`, `env`,
   `max_buffer_size`, `stderr`, `debug_stderr` and `client_app`. All others are ignored, for
   example `hooks`, `plugins`, `settings`, `skills`, `agents`, `add_dirs`, `resume`, `extra_args`,
-  `permission_mode` and `allowed_tools`.
+  `user`, `permission_mode` and `allowed_tools`.
 - Each step arrives as one whole message; there is no partial text while the model writes.
 - The model reads the result of a failed tool as text that begins with "The tool call failed:".
 - `usage_metadata` counts each step once. `total_cost_usd` comes only with the final answer and
@@ -173,6 +173,10 @@ Known limits:
 - Each waiting process needs about 130 MB of memory.
 - If the host program is killed so that it cannot clean up, Claude Code goes on by itself for a
   moment: it tells the model that the tools fail until the model gives up. No tool runs.
+- On Python 3.11 and 3.12 a program can hang if `asyncio.run` ends in the few milliseconds in
+  which a process is being created. This is a fault of asyncio.
+- With a Claude Code older than 2.1.323 (set with `cli_path`), `resets_at` can be missing although
+  a usage limit is used up.
 - Claude Code adds a short note about its environment (folder, system, model, date) to the
   instructions.
 - Images in user messages reach the model only as `[image]`. Images in tool results arrive, but
