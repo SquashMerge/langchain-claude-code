@@ -31,7 +31,7 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.runnables.config import ensure_config
 from langchain_core.tools import BaseTool
-from pydantic import Field, PrivateAttr
+from pydantic import Field, PrivateAttr, model_validator
 from pydantic.errors import PydanticInvalidForJsonSchema
 
 from claude_agent_sdk import (
@@ -46,6 +46,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
     tool as sdk_tool,
 )
+from langchain_claude_code import hand_back
 from langchain_claude_code.claude_code_tools import ClaudeTool, normalize_tools
 
 log = logging.getLogger(__name__)
@@ -259,9 +260,18 @@ class ClaudeCodeChatModel(BaseChatModel):
     )
     api_key: str | None = Field(default=None, description="Anthropic API key")
     oauth_token: str | None = Field(default=None, description="OAuth token")
+    hand_back_tools: bool = Field(
+        default=False,
+        description=(
+            "Return tool calls to the caller as AIMessage.tool_calls instead of "
+            "running the tools inside Claude Code. Claude Code's built-in tools "
+            "and everything from its settings files are then off."
+        ),
+    )
 
     _mcp_servers: dict[str, Any] = {}
     _bound_tools: list[BaseTool] = []
+    _handed_tools: list[Any] = []
     _last_result: ResultMessage | None = None
     _tool_results_var: contextvars.ContextVar | None = PrivateAttr(
         default_factory=lambda: contextvars.ContextVar("claude_code_tool_results")
@@ -269,6 +279,13 @@ class ClaudeCodeChatModel(BaseChatModel):
 
     class Config:
         arbitrary_types_allowed = True
+
+    @model_validator(mode="after")
+    def _prepare_hand_back(self) -> "ClaudeCodeChatModel":
+        if self.hand_back_tools:
+            hand_back.require_mcp()
+            self.disable_streaming = True  # each step is one whole message
+        return self
 
     @property
     def _llm_type(self) -> str:
@@ -669,6 +686,16 @@ class ClaudeCodeChatModel(BaseChatModel):
     ) -> ChatResult:
         """Async generation - primary implementation."""
         config = kwargs.pop("_config", None)
+        if self.hand_back_tools:
+            if kwargs.pop("tool_choice", None) not in (None, "auto", "none"):
+                messages = [*messages, LCSystemMessage("Answer with a tool call, not with text.")]
+            answer, result = await hand_back.call_model(
+                messages, self._build_options(**kwargs), self._handed_tools, self._convert_messages, _system_prompt_transport
+            )
+            if result is not None:
+                answer.response_metadata |= _generation_info_from_result(result)
+                answer.response_metadata.pop("usage", None)  # the total of all steps
+            return ChatResult(generations=[ChatGeneration(message=answer)])
         prompt, system_prompt = self._convert_messages(messages)
 
         if system_prompt and not self.system_prompt:
@@ -828,7 +855,15 @@ class ClaudeCodeChatModel(BaseChatModel):
         tools, etc.) and are already available to the model through
         the framework's native path — bridging them via MCP is both
         redundant and broken.
+
+        With ``hand_back_tools`` they are offered too: the caller runs them.
         """
+        if self.hand_back_tools:
+            defined, refused = hand_back.define_tools(tools)
+            for name, reason in refused.items():
+                log.warning("Claude Code cannot be offered the tool %s: %s", name, reason)
+            return self.model_copy(update={"_handed_tools": defined}).bind(tool_choice=tool_choice, **kwargs)
+
         sdk_tools = []
         tool_names = []
         skipped: list[str] = []

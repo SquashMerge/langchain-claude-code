@@ -1,0 +1,352 @@
+"""Hand tool calls back to the caller while Claude Code waits for the results.
+
+The MCP server that offers the tools runs nothing. A call waits there until the
+caller has run the tool and makes the next model call with its result.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import json
+import logging
+import re
+import uuid
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import replace
+from importlib.metadata import version
+from typing import Any
+
+import claude_agent_sdk as sdk
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages.ai import UsageMetadata
+from langchain_core.utils.function_calling import convert_to_openai_tool
+from mcp.server import Server
+from mcp.types import CallToolResult, ListToolsResult, Tool
+
+log = logging.getLogger(__name__)
+
+SERVER = "langchain-tools"
+PREFIX = f"mcp__{SERVER}__"
+WAITING = "claude_code_waiting"  # response_metadata key: the process that waits for the results
+START_SECONDS = 30.0  # how long Claude Code may take to start the calls the model made
+INTERRUPT_SECONDS = 3.0
+ENVIRONMENT = {
+    "ENABLE_TOOL_SEARCH": "false",  # offer every tool directly
+    "MCP_TOOL_TIMEOUT": str(7 * 24 * 60 * 60 * 1000),  # the caller limits how long a tool runs
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",  # only a streamed message shows its end
+}
+
+
+class ClaudeCodeError(RuntimeError):
+    """A model call through Claude Code failed."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def require_mcp() -> None:
+    """Raise if the installed mcp package cannot hand tool calls back."""
+    if int(version("mcp").split(".")[0]) < 2:
+        raise ClaudeCodeError(f"mcp {version('mcp')} is too old to hand tool calls back; install 2.0 or newer")
+
+
+def define_tools(tools: Sequence[Any]) -> tuple[list[Tool], dict[str, str]]:
+    """Describe tools for Claude Code, and say why others cannot be offered."""
+    defined: list[Tool] = []
+    refused: dict[str, str] = {}
+    for tool in tools:
+        name = getattr(tool, "name", None) or str(tool)[:100]
+        try:
+            function = convert_to_openai_tool(tool)["function"]
+            name = function["name"]
+            schema = {"type": "object", "properties": {}, **(function.get("parameters") or {})}
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,%d}" % (128 - len(PREFIX)), name):
+                raise ValueError("its name is too long or has other characters than letters, digits, _ and -")
+            if {"anyOf", "oneOf", "allOf"} & schema.keys():
+                raise ValueError("its arguments are a choice between schemas")
+            defined.append(Tool.model_validate({
+                "name": name,
+                "description": function.get("description") or "",
+                "inputSchema": schema,
+                # Otherwise a long result goes to a file that the model cannot read.
+                "_meta": {"anthropic/maxResultSizeChars": 500_000},
+            }))
+        except Exception as error:
+            refused[name] = str(error) or type(error).__name__
+    return defined, refused
+
+
+def plain(message: BaseMessage) -> BaseMessage:
+    """Reduce content blocks to text; other blocks are only named."""
+    if isinstance(message.content, str):
+        return message
+    text = [block.get("text") or f"[{block['type']}]" for block in message.content_blocks if block["type"] != "tool_call"]
+    return message.model_copy(update={"content": "\n\n".join(text)})
+
+
+def _tool_result(message: ToolMessage) -> CallToolResult:
+    content: list[dict[str, Any]] = []
+    for block in message.content_blocks:
+        if block["type"] == "image" and block.get("base64"):
+            content.append({"type": "image", "data": block["base64"], "mimeType": block.get("mime_type") or "image/png"})
+        else:
+            content.append({"type": "text", "text": block["text"] if "text" in block else json.dumps(block, default=str)})
+    return CallToolResult.model_validate({"content": content, "isError": message.status == "error"})
+
+
+def _usage(messages: list[dict[str, Any]]) -> UsageMetadata:
+    """Add up the messages of one step; cached tokens are part of the input."""
+    new, read, created, output = (
+        sum(usage.get(key) or 0 for usage in messages)
+        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    )
+    given = new + read + created
+    return UsageMetadata(
+        input_tokens=given, output_tokens=output, total_tokens=given + output,
+        input_token_details={"cache_read": read, "cache_creation": created},
+    )
+
+
+class _Scope:
+    """The Claude Code processes of one agent run."""
+
+    def __init__(self, lasting: bool) -> None:
+        self.lasting, self.ended = lasting, False
+        self.loop = asyncio.get_running_loop()
+        self.sessions: set[_Session] = set()
+        self.waiting: dict[str, _Session] = {}
+
+
+_scope: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar("claude_code_hand_back", default=None)
+
+
+@contextlib.asynccontextmanager
+async def hand_back_scope() -> AsyncIterator[None]:
+    """Let Claude Code wait for tool results until this block ends.
+
+    Put it around one agent run. Without it every step starts a new process
+    that reads the conversation so far as text. At the end, all processes of
+    the run are stopped, also those of sub-agents.
+    """
+    scope = _Scope(lasting=True)
+    token = _scope.set(scope)
+    try:
+        yield
+    finally:
+        scope.ended = True
+        _scope.reset(token)
+        await asyncio.gather(*(session.close() for session in list(scope.sessions)))
+
+
+class _Session:
+    """One Claude Code process that answers one conversation."""
+
+    _closings: set[asyncio.Task[None]] = set()  # keeps the tasks alive until they are done
+
+    def __init__(self, scope: _Scope, options: sdk.ClaudeAgentOptions, tools: list[Tool]) -> None:
+        if scope.ended:
+            raise ClaudeCodeError("the agent run that this model call belongs to has ended")
+        self.scope, self.options, self.tools = scope, options, tools
+        self.history = ""  # the conversation this process has seen
+        self.due: set[str] = set()  # calls handed back, with results still to come
+        self.sent: set[str] = set()  # ids of all calls the model made
+        self.started: set[str] = set()  # ids of all calls Claude Code started
+        self.results: dict[str, asyncio.Future[ToolMessage]] = {}
+        self.items: asyncio.Queue[Any] = asyncio.Queue()
+        self.files = contextlib.ExitStack()
+        self.reader: asyncio.Task[None] | None = None
+        self.closing: asyncio.Task[None] | None = None
+
+        async def list_tools(ctx: Any, params: Any) -> ListToolsResult:
+            return ListToolsResult(tools=tools)
+
+        async def call_tool(ctx: Any, params: Any) -> CallToolResult:
+            call_id = (params.model_dump(by_alias=True).get("_meta") or {}).get("claudecode/toolUseId")
+            if not call_id:
+                error = ClaudeCodeError(f"Claude Code started {params.name} without a tool-call id")
+                self.items.put_nowait(error)
+                raise error
+            self.items.put_nowait(call_id)
+            return _tool_result(await self.result(call_id))
+
+        server = Server(SERVER, version="1", on_list_tools=list_tools, on_call_tool=call_tool)
+        self.client = sdk.ClaudeSDKClient(
+            replace(options, mcp_servers={SERVER: {"type": "sdk", "name": SERVER, "instance": server}})
+        )
+        scope.sessions.add(self)
+
+    def result(self, call_id: str) -> asyncio.Future[ToolMessage]:
+        return self.results.setdefault(call_id, asyncio.get_running_loop().create_future())
+
+    async def start(self, prompt: str, prompt_file: Any) -> None:
+        self.files.enter_context(prompt_file(self.client.options))
+        await self.client.connect()
+        found = (await self.client.get_server_info() or {}).get("claude_code_version") or ""
+        # 2.1.296 is the first that reports itself here, before it gets a prompt.
+        if [int(part) for part in re.findall(r"\d+", found)[:3]] < [2, 1, 296]:
+            raise ClaudeCodeError(
+                f"Claude Code {found or 'of unknown version'} is too old to hand tool calls back; "
+                "install 2.1.296 or newer"
+            )
+        self.reader = asyncio.create_task(self.read())
+        await self.client.query(prompt)
+
+    async def read(self) -> None:
+        try:
+            async for message in self.client.receive_messages():
+                self.items.put_nowait(message)
+            self.items.put_nowait(ClaudeCodeError("Claude Code ended without an answer"))
+        except Exception as error:
+            self.items.put_nowait(error)
+
+    def changed(self, options: sdk.ClaudeAgentOptions, tools: list[Tool], history: str, results: Any) -> str:
+        """Name what no longer matches the conversation this process has seen."""
+        same = {
+            "the offered tools": tools == self.tools,
+            "the system prompt": options.system_prompt.startswith(self.options.system_prompt),
+            "earlier messages": history.startswith(self.history) and self.due <= results.keys(),
+            "the model options": replace(options, system_prompt="") == replace(self.options, system_prompt=""),
+        }
+        return ", ".join(name for name, unchanged in same.items() if not unchanged)
+
+    async def answer(self) -> tuple[AIMessage, sdk.ResultMessage | None]:
+        """Read until the model wants tools to run or has finished."""
+        texts: list[str] = []
+        calls: dict[str, dict[str, Any]] = {}
+        refused: list[str] = []
+        usages: list[dict[str, Any]] = []
+        result = model = None
+        streaming = False
+        while result is None:
+            unknown = self.started - self.sent
+            if calls and not streaming and not unknown and calls.keys() & self.started:
+                self.due = set(calls)  # only now is it sure that Claude Code uses the ids
+                break
+            try:
+                limit = START_SECONDS if not streaming and (calls or unknown) else None
+                item = await asyncio.wait_for(self.items.get(), limit)
+            except TimeoutError:
+                raise ClaudeCodeError("Claude Code did not start the tool calls that the model made") from None
+            match item:
+                case BaseException():
+                    raise item
+                case str():
+                    self.started.add(item)
+                case sdk.StreamEvent(event={"type": "message_start", "message": message}):
+                    if self.due - self.started:
+                        raise ClaudeCodeError("Claude Code went on without all tool results")
+                    self.due, streaming, model = set(), True, message.get("model")
+                    calls.clear()
+                    usages.append(dict(message.get("usage") or {}))
+                case sdk.StreamEvent(event={"type": "message_delta", "usage": dict(usage)}):
+                    usages[-1].update({key: value for key, value in usage.items() if value is not None})
+                case sdk.StreamEvent(event={"type": "message_stop"}):
+                    streaming = False
+                case sdk.AssistantMessage(content=blocks):
+                    for block in blocks:
+                        if isinstance(block, sdk.TextBlock):
+                            texts.append(block.text)
+                        elif isinstance(block, sdk.ToolUseBlock):
+                            if block.id in self.sent:
+                                raise ClaudeCodeError("the model used a tool-call id twice")
+                            self.sent.add(block.id)
+                            name = block.name.removeprefix(PREFIX)
+                            if name == block.name or name not in {tool.name for tool in self.tools} \
+                                    or "__unparsedToolInput" in block.input:
+                                log.warning("Claude Code refused a call to %r", block.name[:128])
+                                refused.append(block.name[:128])
+                            else:
+                                calls[block.id] = {"name": name, "args": block.input, "id": block.id, "type": "tool_call"}
+                case sdk.ResultMessage(is_error=True):
+                    raise ClaudeCodeError(item.result or "; ".join(item.errors or []) or item.subtype, item.api_error_status)
+                case sdk.ResultMessage():
+                    result = item
+        info: dict[str, Any] = {"finish_reason": "tool_calls", "model_name": model}
+        if refused:
+            info["refused_tool_calls"] = refused
+        return AIMessage(
+            content="\n".join(texts), tool_calls=list(calls.values()) if result is None else [],
+            usage_metadata=_usage(usages), response_metadata=info,
+        ), result
+
+    async def close(self) -> None:
+        """Stop the process. This goes on even if the caller is cancelled."""
+        if self.closing is None:
+            self.closing = asyncio.create_task(self._close())
+            self._closings.add(self.closing)
+            self.closing.add_done_callback(self._closings.discard)
+        await asyncio.shield(self.closing)
+
+    async def _close(self) -> None:
+        self.scope.sessions.discard(self)
+        self.items.put_nowait(ClaudeCodeError("the agent run has ended"))
+        try:
+            # Without this Claude Code goes on with an error for each open call.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.client.interrupt(), INTERRUPT_SECONDS)
+        finally:
+            if self.reader is not None:
+                self.reader.cancel()
+            try:
+                await self.client.disconnect()
+            except Exception as error:
+                log.warning("Claude Code did not close cleanly: %s", error)
+            finally:
+                self.files.close()
+
+
+async def call_model(
+    messages: Sequence[BaseMessage],
+    options: sdk.ClaudeAgentOptions,
+    tools: list[Tool],
+    render: Callable[[Sequence[BaseMessage]], tuple[str, str | None]],
+    prompt_file: Callable[[sdk.ClaudeAgentOptions], Any],
+) -> tuple[AIMessage, sdk.ResultMessage | None]:
+    """Make one model call. Its answer has the tool calls for the caller to run."""
+    scope = _scope.get()
+    if scope is None or scope.loop is not asyncio.get_running_loop():
+        scope = _Scope(lasting=False)
+
+    history, system = render([plain(message) for message in messages])
+    options = replace(
+        options, system_prompt="\n\n".join(filter(None, [options.system_prompt, system])),
+        # Offer the caller's tools only: no built-ins, nothing from settings files.
+        tools=[], allowed_tools=[PREFIX + tool.name for tool in tools], permission_mode="dontAsk",
+        setting_sources=[], strict_mcp_config=True, mcp_servers={}, hooks=None,
+        verbatim_prompts=True, include_partial_messages=True, env={**options.env, **ENVIRONMENT},
+    )
+    last = max((i for i, message in enumerate(messages) if isinstance(message, AIMessage)), default=-1)
+    tail = messages[last + 1:]
+    results = {message.tool_call_id: message for message in tail if isinstance(message, ToolMessage)}
+    session = scope.waiting.pop(messages[last].response_metadata.get(WAITING), None) if last >= 0 else None
+    if session and (changed := session.changed(options, tools, history, results)):
+        log.info("starting Claude Code again: %s changed", changed)
+        await session.close()
+        session = None
+
+    keep = False
+    try:
+        if session is None:
+            session = _Session(scope, options, tools)
+            await session.start(history, prompt_file)
+        else:
+            notes = [plain(message).content for message in tail if isinstance(message, HumanMessage)]
+            if added := options.system_prompt[len(session.options.system_prompt):].strip():
+                notes.insert(0, f"[Added to your instructions]\n{added}")
+            if notes:
+                await session.client.query("\n\n".join(notes))  # read together with the results
+            for call_id in session.due:
+                session.result(call_id).set_result(results[call_id])
+        answer, result = await session.answer()
+        if answer.tool_calls and scope.lasting:
+            key = answer.response_metadata[WAITING] = uuid.uuid4().hex
+            session.options, session.history = options, render([plain(message) for message in [*messages, answer]])[0]
+            scope.waiting[key] = session
+            keep = True
+        return answer, result
+    finally:
+        if session is not None and not keep:
+            await session.close()
