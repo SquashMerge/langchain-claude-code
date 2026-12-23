@@ -19,7 +19,7 @@ from importlib.metadata import version
 from typing import Any
 
 import claude_agent_sdk as sdk
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from mcp.server import Server
@@ -36,7 +36,10 @@ ENVIRONMENT = {
     "ENABLE_TOOL_SEARCH": "false",  # offer every tool directly
     "MCP_TOOL_TIMEOUT": str(7 * 24 * 60 * 60 * 1000),  # the caller limits how long a tool runs
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",  # only a streamed message shows its end
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # its own memory files are not settings
 }
+# A line in a message that reads like the start of another one in a replay.
+ROLE_LINE = re.compile(r"^(?=[^\S\n]*(?:Human|Assistant|Tool)\b[^\n:]*:)", re.MULTILINE)
 
 
 class ClaudeCodeError(RuntimeError):
@@ -80,11 +83,21 @@ def define_tools(tools: Sequence[Any]) -> tuple[list[Tool], dict[str, str]]:
 
 
 def plain(message: BaseMessage) -> BaseMessage:
-    """Reduce content blocks to text; other blocks are only named."""
-    if isinstance(message.content, str):
-        return message
-    text = [block.get("text") or f"[{block['type']}]" for block in message.content_blocks if block["type"] != "tool_call"]
-    return message.model_copy(update={"content": "\n\n".join(text)})
+    """Reduce a message to text that cannot pass for another role's message."""
+    def safe(name: str | None) -> str:
+        return re.sub(r"[^\w.-]+", "_", name or "")
+
+    text = message.content
+    if not isinstance(text, str):
+        blocks = [block for block in message.content_blocks if block["type"] != "tool_call"]
+        text = "\n\n".join(block.get("text") or f"[{block['type']}]" for block in blocks)
+    text = re.sub(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]", "\n", text)
+    if isinstance(message, ToolMessage):
+        return message.model_copy(update={"content": json.dumps(text, ensure_ascii=False), "name": safe(message.name)})
+    if isinstance(message, SystemMessage):
+        return message.model_copy(update={"content": text})
+    calls = [{**call, "name": safe(call["name"])} for call in getattr(message, "tool_calls", [])]
+    return message.model_copy(update={"content": ROLE_LINE.sub("> ", text), **({"tool_calls": calls} if calls else {})})
 
 
 def _tool_result(message: ToolMessage) -> CallToolResult:
@@ -110,31 +123,32 @@ def _usage(messages: list[dict[str, Any]]) -> UsageMetadata:
     )
 
 
-class _Scope:
+class HandBackScope:
     """The Claude Code processes of one agent run."""
 
     def __init__(self, lasting: bool) -> None:
         self.lasting, self.ended = lasting, False
+        self.started = 0  # how many processes the run has needed so far
         self.loop = asyncio.get_running_loop()
         self.sessions: set[_Session] = set()
         self.waiting: dict[str, _Session] = {}
 
 
-_scope: contextvars.ContextVar[_Scope | None] = contextvars.ContextVar("claude_code_hand_back", default=None)
+_scope: contextvars.ContextVar[HandBackScope | None] = contextvars.ContextVar("claude_code_hand_back", default=None)
 
 
 @contextlib.asynccontextmanager
-async def hand_back_scope() -> AsyncIterator[None]:
+async def hand_back_scope() -> AsyncIterator[HandBackScope]:
     """Let Claude Code wait for tool results until this block ends.
 
     Put it around one agent run. Without it every step starts a new process
     that reads the conversation so far as text. At the end, all processes of
     the run are stopped, also those of sub-agents.
     """
-    scope = _Scope(lasting=True)
+    scope = HandBackScope(lasting=True)
     token = _scope.set(scope)
     try:
-        yield
+        yield scope
     finally:
         scope.ended = True
         _scope.reset(token)
@@ -146,7 +160,7 @@ class _Session:
 
     _closings: set[asyncio.Task[None]] = set()  # keeps the tasks alive until they are done
 
-    def __init__(self, scope: _Scope, options: sdk.ClaudeAgentOptions, tools: list[Tool]) -> None:
+    def __init__(self, scope: HandBackScope, options: sdk.ClaudeAgentOptions, tools: list[Tool]) -> None:
         if scope.ended:
             raise ClaudeCodeError("the agent run that this model call belongs to has ended")
         self.scope, self.options, self.tools = scope, options, tools
@@ -177,6 +191,7 @@ class _Session:
             replace(options, mcp_servers={SERVER: {"type": "sdk", "name": SERVER, "instance": server}})
         )
         scope.sessions.add(self)
+        scope.started += 1
 
     def result(self, call_id: str) -> asyncio.Future[ToolMessage]:
         return self.results.setdefault(call_id, asyncio.get_running_loop().create_future())
@@ -245,7 +260,7 @@ class _Session:
                     usages[-1].update({key: value for key, value in usage.items() if value is not None})
                 case sdk.StreamEvent(event={"type": "message_stop"}):
                     streaming = False
-                case sdk.AssistantMessage(content=blocks):
+                case sdk.AssistantMessage(error=None, content=blocks):  # others are Claude Code's own notes
                     for block in blocks:
                         if isinstance(block, sdk.TextBlock):
                             texts.append(block.text)
@@ -308,7 +323,7 @@ async def call_model(
     """Make one model call. Its answer has the tool calls for the caller to run."""
     scope = _scope.get()
     if scope is None or scope.loop is not asyncio.get_running_loop():
-        scope = _Scope(lasting=False)
+        scope = HandBackScope(lasting=False)
 
     history, system = render([plain(message) for message in messages])
     options = replace(
@@ -317,6 +332,7 @@ async def call_model(
         tools=[], allowed_tools=[PREFIX + tool.name for tool in tools], permission_mode="dontAsk",
         setting_sources=[], strict_mcp_config=True, mcp_servers={}, hooks=None,
         verbatim_prompts=True, include_partial_messages=True, env={**options.env, **ENVIRONMENT},
+        extra_args={**options.extra_args, "no-session-persistence": None},  # keep nothing on disk
     )
     last = max((i for i, message in enumerate(messages) if isinstance(message, AIMessage)), default=-1)
     tail = messages[last + 1:]

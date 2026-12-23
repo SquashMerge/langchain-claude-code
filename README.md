@@ -104,6 +104,55 @@ model = ClaudeCodeChatModel(
 )
 ```
 
+### Handing Tool Calls Back
+
+By default Claude Code runs bound tools itself, and your agent sees only the final answer.
+With `hand_back_tools=True` the model returns `tool_calls` like other chat models. Your agent
+runs the tools, with its own middleware, runtime arguments and limits, while Claude Code waits
+for the results.
+
+```python
+from langchain.agents import create_agent
+from langchain_claude_code import ClaudeCodeChatModel, hand_back_scope
+
+agent = create_agent(ClaudeCodeChatModel(model="sonnet", hand_back_tools=True), tools=[...])
+
+async with hand_back_scope():
+    result = await agent.ainvoke({"messages": [("user", "...")]})
+```
+
+Put `hand_back_scope()` around each agent run. One Claude Code process then answers all steps
+of the run, and every process is stopped when the block ends. Without it each step starts a new
+process that reads the conversation as text; this is also what happens if earlier messages,
+tools, the system prompt or model options change during the run. Text added to the end of the
+system prompt is passed on to the waiting process. The object that `async with` returns counts
+the processes in `started`.
+
+This mode needs `mcp` 2 and Claude Code 2.1.296 or newer; older versions are refused with an
+error. `define_tools(tools)` tells you which tools cannot be offered, and why.
+
+What is different in this mode:
+
+- Only bound tools are offered. Built-in tools, settings files, `CLAUDE.md`, memory, hooks and
+  other MCP servers are off, and `permission_mode` and `allowed_tools` have no effect.
+- Each step arrives as one whole message; there is no partial text while the model writes.
+- `usage_metadata` counts each step once. `total_cost_usd` comes only with the final answer and
+  covers all steps of that process.
+- Failures raise `ClaudeCodeError`, with the HTTP status in `status_code` if there is one.
+- If the model calls a tool that was not offered, Claude Code tells the model so itself. The
+  name is logged and listed in `response_metadata["refused_tool_calls"]`.
+- Conversations are not saved to disk by Claude Code.
+
+Known limits:
+
+- Each waiting process needs about 130 MB of memory.
+- If the host program is killed so that it cannot clean up, Claude Code goes on by itself for a
+  moment: it tells the model that the tools fail until the model gives up. No tool runs.
+- Claude Code adds a short note about its environment (folder, system, model, date) to the
+  instructions.
+- Images in user messages reach the model only as `[image]`. Images in tool results arrive, but
+  not again after a new process has read the conversation as text.
+
 ### Streaming
 
 ```python
@@ -125,6 +174,7 @@ async for chunk in model.astream([HumanMessage(content="Write a poem")]):
 | `cwd` | `str` | `None` | Working directory for file operations |
 | `api_key` | `str` | `None` | Anthropic API key |
 | `oauth_token` | `str` | `None` | Claude Code OAuth token |
+| `hand_back_tools` | `bool` | `False` | Return tool calls to the caller instead of running them in Claude Code |
 
 ## Permission Modes
 

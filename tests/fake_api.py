@@ -78,6 +78,8 @@ class FakeApi:
                 for index, block in enumerate(blocks):
                     if block["type"] == "break off":
                         return
+                    if block["type"] == "overloaded":
+                        return self.event("error", error={"type": "overloaded_error", "message": "Overloaded"})
                     if block["type"] == "text":
                         start, delta = {**block, "text": ""}, {"type": "text_delta", "text": block["text"]}
                     else:

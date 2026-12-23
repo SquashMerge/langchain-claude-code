@@ -1,0 +1,21 @@
+# Changelog
+
+## 0.1.7
+
+### Added
+
+- `hand_back_tools=True`: the model returns `tool_calls` and Claude Code waits while the calling
+  agent runs them. Tools with injected runtime arguments work, and agent middleware sees every
+  call. Off by default. See "Handing Tool Calls Back" in the README.
+- `hand_back_scope()`, `define_tools()` and `ClaudeCodeError` for this mode.
+
+### Changed for everybody
+
+- Optional tool arguments stay optional. Until now the model was told that every argument is
+  required.
+- Prompts are sent as they are. Until now Claude Code added the content of a file to the prompt
+  wherever it read `@/path`.
+- Needs `claude-agent-sdk` 0.2.166 or newer (`<0.3`), which sends prompts unchanged and brings
+  Claude Code 2.1.299.
+
+Nothing else changes for callers that do not turn the new mode on.
