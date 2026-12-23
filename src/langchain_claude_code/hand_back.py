@@ -180,15 +180,20 @@ async def hand_back_scope() -> AsyncIterator[HandBackScope]:
     finally:
         scope.ended = True
         _scope.reset(token)
-        await asyncio.gather(*(session.close() for session in list(scope.sessions)))
+        if lives := [session.stop() for session in scope.sessions]:
+            await asyncio.wait(lives)
 
 
 class _Session:
-    """One Claude Code process that answers one conversation."""
+    """One Claude Code process that answers one conversation.
 
-    _closings: set[asyncio.Task[None]] = set()  # keeps the tasks alive until they are done
+    One task starts the process, reads from it and stops it. So the process
+    is stopped at whatever moment that task is cancelled.
+    """
 
-    def __init__(self, scope: HandBackScope, options: sdk.ClaudeAgentOptions, tools: list[Tool]) -> None:
+    def __init__(
+        self, scope: HandBackScope, options: sdk.ClaudeAgentOptions, tools: list[Tool], prompt: str, prompt_file: Any,
+    ) -> None:
         self.scope, self.options, self.tools = scope, options, tools
         self.history = ""  # the conversation this process has seen
         self.due: set[str] = set()  # calls handed back, with results still to come
@@ -196,9 +201,6 @@ class _Session:
         self.started: set[str] = set()  # ids of all calls Claude Code started
         self.results: dict[str, asyncio.Future[ToolMessage]] = {}
         self.items: asyncio.Queue[Any] = asyncio.Queue()
-        self.starting: asyncio.Task[None] | None = None
-        self.reader: asyncio.Task[None] | None = None
-        self.closing: asyncio.Task[None] | None = None
 
         async def list_tools(ctx: Any, params: Any) -> ListToolsResult:
             return ListToolsResult(tools=tools)
@@ -217,39 +219,54 @@ class _Session:
             options, system_prompt=options.system_prompt + FORMAT,
             mcp_servers={SERVER: {"type": "sdk", "name": SERVER, "instance": server}},
         ))
+        self.life = asyncio.create_task(self._live(prompt, prompt_file))
+        self.life.add_done_callback(lambda life: self.items.put_nowait(ClaudeCodeError(ENDED)))
         scope.sessions.add(self)
         scope.started += 1
 
     def result(self, call_id: str) -> asyncio.Future[ToolMessage]:
         return self.results.setdefault(call_id, asyncio.get_running_loop().create_future())
 
-    async def start(self, prompt: str, prompt_file: Any) -> None:
-        self.starting = asyncio.create_task(self._start(prompt, prompt_file))
-        await asyncio.wait([self.starting])
-        if self.starting.cancelled():  # by close()
-            raise ClaudeCodeError(ENDED)
-        self.starting.result()
-
-    async def _start(self, prompt: str, prompt_file: Any) -> None:
-        with prompt_file(self.client.options):  # Claude Code has read it once it is connected
-            await self.client.connect()
-        found = (await self.client.get_server_info() or {}).get("claude_code_version") or ""
-        # 2.1.296 is the first that reports itself here, before it gets a prompt.
-        if [int(part) for part in re.findall(r"\d+", found)[:3]] < [2, 1, 296]:
-            raise ClaudeCodeError(
-                f"Claude Code {found or 'of unknown version'} is too old to hand tool calls back; "
-                "install 2.1.296 or newer"
-            )
-        self.reader = asyncio.create_task(self.read())
-        await self.client.query(prompt)
-
-    async def read(self) -> None:
+    async def _live(self, prompt: str, prompt_file: Any) -> None:
         try:
+            with prompt_file(self.client.options):  # Claude Code has read it once it is connected
+                await self.client.connect()
+            found = (await self.client.get_server_info() or {}).get("claude_code_version") or ""
+            # 2.1.296 is the first that reports itself here, before it gets a prompt.
+            if [int(part) for part in re.findall(r"\d+", found)[:3]] < [2, 1, 296]:
+                raise ClaudeCodeError(
+                    f"Claude Code {found or 'of unknown version'} is too old to hand tool calls back; "
+                    "install 2.1.296 or newer"
+                )
+            await self.client.query(prompt)
             async for message in self.client.receive_messages():
                 self.items.put_nowait(message)
-            self.items.put_nowait(ClaudeCodeError("Claude Code ended without an answer"))
+            raise ClaudeCodeError("Claude Code ended without an answer")
         except Exception as error:
             self.items.put_nowait(error)
+        finally:
+            await self._disconnect()
+
+    async def _disconnect(self) -> None:
+        async def end() -> AsyncIterator[dict[str, Any]]:
+            yield {"type": "control_request", "request_id": "end", "request": {"subtype": "end_session"}}
+
+        # Without this Claude Code goes on with queued messages, and with an error for each open call.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await asyncio.wait_for(self.client.query(end()), END_SECONDS)
+        # asyncio.run cancels every task when it ends. The SDK then leaves the process as it is, so ask it again.
+        for _ in range(3):
+            try:
+                return await self.client.disconnect()
+            except asyncio.CancelledError:
+                continue
+            except Exception as error:
+                return log.warning("Claude Code did not close cleanly: %s", error)
+
+    def stop(self) -> asyncio.Task[None]:
+        """Have the process stopped. This goes on even if nobody waits for it: its timers keep the task alive."""
+        self.life.cancel()
+        return self.life
 
     def changed(self, options: sdk.ClaudeAgentOptions, tools: list[Tool], history: str, results: Any) -> str:
         """Name what no longer matches the conversation this process has seen."""
@@ -327,32 +344,6 @@ class _Session:
             usage_metadata=_usage(usages), response_metadata=info,
         ), result
 
-    async def close(self) -> None:
-        """Stop the process. This goes on even if the caller is cancelled."""
-        if self.closing is None:
-            self.closing = asyncio.create_task(self._close())
-            self._closings.add(self.closing)
-            self.closing.add_done_callback(self._closings.discard)
-        await asyncio.shield(self.closing)
-
-    async def _close(self) -> None:
-        async def end() -> AsyncIterator[dict[str, Any]]:
-            yield {"type": "control_request", "request_id": "end", "request": {"subtype": "end_session"}}
-
-        self.items.put_nowait(ClaudeCodeError(ENDED))
-        try:
-            if self.starting is not None:
-                self.starting.cancel()
-                await asyncio.gather(self.starting, return_exceptions=True)
-            # Without this Claude Code goes on with queued messages, and with an error for each open call.
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.client.query(end()), END_SECONDS)
-        finally:
-            try:
-                await self.client.disconnect()
-            except Exception as error:
-                log.warning("Claude Code did not close cleanly: %s", error)
-
 
 async def call_model(
     messages: Sequence[BaseMessage],
@@ -384,15 +375,15 @@ async def call_model(
         session = scope.waiting.pop(talk[last].response_metadata.get(WAITING), None) if last >= 0 else None
         if session and (changed := session.changed(options, tools, history, results)):
             log.info("starting Claude Code again: %s changed", changed)
-            await session.close()
+            await asyncio.wait([session.stop()])
             session = None
         if scope.ended:
             raise ClaudeCodeError(ENDED)
 
         if session is None:
-            session = _Session(scope, options, tools)
             alone = len(talk) == 1 and isinstance(talk[0], HumanMessage)
-            await session.start(USER + _text(talk[0]) if alone else REPLAY + history, prompt_file)
+            prompt = USER + _text(talk[0]) if alone else REPLAY + history
+            session = _Session(scope, options, tools, prompt, prompt_file)
         else:
             notes = [message for message in tail if isinstance(message, HumanMessage)]
             if added := options.system_prompt[len(session.options.system_prompt):].strip():
@@ -414,4 +405,4 @@ async def call_model(
         raise ClaudeCodeError(f"{type(error).__name__}: {error}") from error
     finally:
         if session is not None and not keep:
-            await session.close()
+            await asyncio.wait([session.stop()])

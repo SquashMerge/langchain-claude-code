@@ -9,6 +9,7 @@ import subprocess
 import time
 from typing import Any
 
+import anyio
 import claude_agent_sdk as sdk
 import pytest
 from claude_agent_sdk import ClaudeSDKClient
@@ -464,38 +465,43 @@ def test_an_interrupted_run_leaves_nothing_behind(cli, how):
     assert all(seconds < 5 for seconds in took)
 
 
-@pytest.mark.parametrize("step, how", [("query", "shutdown"), ("disconnect", "cancel twice")])
-def test_an_interrupted_close_still_stops_the_process(cli, monkeypatch, step, how):
-    cli.script(lambda body: [text("done")] if results(body) else [use("slow", {"seconds": 60})])
-    real = getattr(ClaudeSDKClient, step)
-
-    async def one():
-        async with hand_back_scope():
-            await create_agent(model(), [slow]).ainvoke({"messages": [HumanMessage("hi")]})
+@pytest.mark.parametrize("again", ["cancel", "shutdown"])
+@pytest.mark.parametrize("moment", ["end of the scope", "query", "disconnect"])
+def test_a_frozen_process_is_killed_though_the_stop_is_interrupted(cli, monkeypatch, moment, again):
+    cli.script(lambda body: [use("slow", {"seconds": 60})])
 
     async def call():
-        inside = asyncio.Event()
+        scopes, inside = [], asyncio.Event()
 
-        async def delayed(self, *args):
-            inside.set()
-            await asyncio.sleep(0.2)
-            await real(self, *args)
-        task = asyncio.create_task(one())
+        async def turn():
+            async with hand_back_scope() as scope:
+                scopes.append(scope)
+                await create_agent(model(), [slow]).ainvoke({"messages": [HumanMessage("hi")]})
+        task = asyncio.create_task(turn())
         while not ran:
             await asyncio.sleep(0.01)
-        monkeypatch.setattr(ClaudeSDKClient, step, delayed)
-        if step == "disconnect":
-            monkeypatch.setattr(hand_back, "END_SECONDS", 0)  # only this can stop the process now
+        os.kill(cli.pids[0], signal.SIGSTOP)  # it ignores "end_session", the end of its input and SIGTERM
+        patient = anyio.fail_after
+        monkeypatch.setattr(anyio, "fail_after", lambda seconds: patient(min(seconds, 0.3)))
+        if moment != "end of the scope":
+            real = getattr(ClaudeSDKClient, moment)
+
+            async def entered(self, *args):
+                inside.set()
+                await asyncio.sleep(0.1 if moment == "query" else 0)
+                await real(self, *args)
+            monkeypatch.setattr(ClaudeSDKClient, moment, entered)
         task.cancel()
-        await asyncio.wait_for(inside.wait(), 5)
-        if how == "shutdown":
-            return  # asyncio.run cancels what is still running
+        while not (scopes[0].ended if moment == "end of the scope" else inside.is_set()):
+            await asyncio.sleep(0)
+        if again == "shutdown":
+            return  # asyncio.run cancels all tasks, also one that is stopping a process
         task.cancel()
-        await asyncio.wait([task])
-        await asyncio.sleep(2)
+        await asyncio.sleep(1.5)
         assert not cli.running()
+    began = time.monotonic()
     asyncio.run(call())
-    assert not cli.running()
+    assert not cli.running() and time.monotonic() - began < 6
 
 
 def test_a_close_that_fails_does_not_hide_the_answer(cli, monkeypatch, caplog):
