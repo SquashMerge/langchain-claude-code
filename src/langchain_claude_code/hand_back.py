@@ -288,7 +288,6 @@ class _Session:
                     if self.due - self.started:
                         raise ClaudeCodeError("Claude Code went on without all tool results")
                     self.due, streaming, model = set(), True, message.get("model")
-                    calls.clear()
                     usages.append(dict(message.get("usage") or {}))
                 case sdk.StreamEvent(event={"type": "message_delta", "delta": dict(delta), "usage": dict(usage)}):
                     usages[-1].update({key: value for key, value in usage.items() if value is not None})
@@ -349,8 +348,6 @@ class _Session:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.client.query(end()), END_SECONDS)
         finally:
-            if self.reader is not None:
-                self.reader.cancel()
             try:
                 await self.client.disconnect()
             except Exception as error:
