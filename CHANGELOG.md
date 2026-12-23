@@ -14,7 +14,8 @@
 ### Changed for everybody
 
 - The system prompt always goes to Claude Code in a private temporary file. Until now a short one
-  was on the command line, where other users of the computer can read it.
+  was on the command line, where other users of the computer can read it. This needs a writable
+  temporary folder. If the program is killed during a call, the file stays there.
 - Optional tool arguments stay optional. Until now the model was told that every argument is
   required.
 - Prompts are sent as they are. Until now Claude Code added the content of a file to the prompt

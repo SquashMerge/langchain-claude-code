@@ -155,6 +155,8 @@ What is different in this mode:
   name is logged and listed in `response_metadata["refused_tool_calls"]`.
 - If the model's answer ends with a refusal, none of its tool calls is handed back.
 - Claude Code does not save the conversation to disk. The one exception is in the known limits.
+  Claude Code logs the name, time and duration of each tool call in its cache folder, but not the
+  arguments or the result.
 
 Known limits:
 
