@@ -392,6 +392,26 @@ def test_a_process_that_dies_while_its_tool_runs_says_so(cli, notes):
     assert isinstance(caught.value.__cause__, sdk.ProcessError)
 
 
+def test_a_message_that_cannot_be_written_fails_the_run(cli, monkeypatch):
+    cli.script(lambda body: [text("done")] if results(body) else [use("look", {"word": "ab"})])
+    real = ClaudeSDKClient.query
+
+    async def query(self, prompt, *args, **kwargs):
+        if "and this" in str(prompt):
+            raise ValueError("cannot be written")
+        await real(self, prompt, *args, **kwargs)
+    monkeypatch.setattr(ClaudeSDKClient, "query", query)
+
+    async def call():
+        bound = model().bind_tools([look])
+        async with hand_back_scope():
+            answer = await bound.ainvoke("hi")
+            result = ToolMessage("ab means 2", tool_call_id=answer.tool_calls[0]["id"])
+            await bound.ainvoke([HumanMessage("hi"), answer, result, HumanMessage("and this")])
+    with pytest.raises(ClaudeCodeError, match="cannot be written"):
+        asyncio.run(call())
+
+
 @pytest.mark.parametrize("words", [["ab"], ["ab", "cd", "ef", "gh"]])
 @pytest.mark.parametrize("answered", [False, True])  # has Claude Code gone on before the results come?
 def test_a_call_that_claude_code_gives_up_fails_the_run(cli, monkeypatch, words, answered):
@@ -617,6 +637,25 @@ def test_stopping_a_process_is_tried_three_times(cli, monkeypatch, caplog, cance
         return left
     assert bool(asyncio.run(call())) == ("may still be running" in caplog.text) == (cancels == 3)
     assert len(tries) == 3
+
+
+@pytest.mark.parametrize("more", [0, 1])
+def test_a_stop_interrupted_inside_the_sdk_is_carried_through(cli, monkeypatch, more):
+    cli.script(lambda body: [use("look", {"word": "ab"})])
+
+    async def call():
+        async with hand_back_scope() as scope:
+            await model().bind_tools([look]).ainvoke("hi")
+            [session] = scope.sessions
+            freeze(cli, monkeypatch)
+            for _ in range(1 + more):  # the end of the scope is one more
+                session.stop()
+                await asyncio.sleep(0.1)  # the SDK has closed the pipe and refuses to write "end_session" again
+        left = cli.running()
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        assert not left
+    asyncio.run(call())
 
 
 @pytest.mark.parametrize("again", ["cancel", "shutdown"])
