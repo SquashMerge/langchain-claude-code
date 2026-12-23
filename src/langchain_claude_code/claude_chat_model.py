@@ -31,7 +31,7 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.runnables import Runnable, RunnableConfig
 from langchain_core.runnables.config import ensure_config
 from langchain_core.tools import BaseTool
-from pydantic import Field, PrivateAttr
+from pydantic import Field, PrivateAttr, model_validator
 from pydantic.errors import PydanticInvalidForJsonSchema
 
 from claude_agent_sdk import (
@@ -46,6 +46,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
     tool as sdk_tool,
 )
+from langchain_claude_code import hand_back
 from langchain_claude_code.claude_code_tools import ClaudeTool, normalize_tools
 
 log = logging.getLogger(__name__)
@@ -201,24 +202,22 @@ def _generation_info_from_result(msg: "ResultMessage") -> dict[str, Any]:
     return info
 
 
-# Linux refuses to start a process when any single argument is longer than
-# 128 KiB, and the SDK passes a string system prompt as one argument.
-_MAX_SYSTEM_PROMPT_ARGUMENT_BYTES = 100_000
-
-
 @contextlib.contextmanager
 def _system_prompt_transport(options: ClaudeAgentOptions) -> Iterator[None]:
-    """Pass a long system prompt to the CLI in a private file while it runs."""
+    """Pass the system prompt to the CLI in a private file while it runs.
+
+    The SDK would make it an argument. Other users can see those, and Linux
+    refuses to start a process with an argument longer than 128 KiB.
+    """
     prompt = options.system_prompt
-    data = os.fsencode(prompt) if isinstance(prompt, str) else b""
-    if len(data) <= _MAX_SYSTEM_PROMPT_ARGUMENT_BYTES:
+    if not prompt or not isinstance(prompt, str):
         yield
         return
     # mkstemp creates the file readable by this user only.
     descriptor, path = tempfile.mkstemp(prefix="claude-system-prompt-", suffix=".txt")
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
+            handle.write(prompt.encode("utf-8", "surrogateescape"))  # whatever the locale is
         options.system_prompt = {"type": "file", "path": path}
         yield
     finally:
@@ -259,9 +258,18 @@ class ClaudeCodeChatModel(BaseChatModel):
     )
     api_key: str | None = Field(default=None, description="Anthropic API key")
     oauth_token: str | None = Field(default=None, description="OAuth token")
+    hand_back_tools: bool = Field(
+        default=False,
+        description=(
+            "Return tool calls to the caller as AIMessage.tool_calls instead of "
+            "running the tools inside Claude Code. Claude Code's built-in tools "
+            "and everything from its settings files are then off."
+        ),
+    )
 
     _mcp_servers: dict[str, Any] = {}
     _bound_tools: list[BaseTool] = []
+    _handed_tools: list[Any] = []
     _last_result: ResultMessage | None = None
     _tool_results_var: contextvars.ContextVar | None = PrivateAttr(
         default_factory=lambda: contextvars.ContextVar("claude_code_tool_results")
@@ -269,6 +277,13 @@ class ClaudeCodeChatModel(BaseChatModel):
 
     class Config:
         arbitrary_types_allowed = True
+
+    @model_validator(mode="after")
+    def _prepare_hand_back(self) -> "ClaudeCodeChatModel":
+        if self.hand_back_tools:
+            hand_back.require_mcp()
+            self.disable_streaming = True  # each step is one whole message
+        return self
 
     @property
     def _llm_type(self) -> str:
@@ -345,6 +360,8 @@ class ClaudeCodeChatModel(BaseChatModel):
             "permission_mode": self.permission_mode,
             "allowed_tools": normalize_tools(list(self.allowed_tools)),
             "disallowed_tools": normalize_tools(list(self.disallowed_tools)),
+            # Otherwise "@/path" anywhere in a prompt makes Claude Code read that file.
+            "verbatim_prompts": True,
         }
 
         if self.fallback_model:
@@ -667,6 +684,21 @@ class ClaudeCodeChatModel(BaseChatModel):
     ) -> ChatResult:
         """Async generation - primary implementation."""
         config = kwargs.pop("_config", None)
+        if self.hand_back_tools:
+            choice = kwargs.pop("tool_choice", None)
+            choice = choice.get("type") if isinstance(choice, dict) else choice
+            if choice not in (None, False, "auto", "none"):
+                messages = [*messages, LCSystemMessage("Answer with a tool call, not with text.")]
+            answer, result = await hand_back.call_model(
+                messages, self._build_options(**kwargs), [] if choice == "none" else self._handed_tools,
+                _system_prompt_transport,
+            )
+            # LangChain's summarization reads the usage only if this names the same provider.
+            answer.response_metadata["model_provider"] = self._get_ls_params().get("ls_provider")
+            if result is not None:
+                answer.response_metadata |= _generation_info_from_result(result)
+                answer.response_metadata.pop("usage", None)  # the total of all steps
+            return ChatResult(generations=[ChatGeneration(message=answer)])
         prompt, system_prompt = self._convert_messages(messages)
 
         if system_prompt and not self.system_prompt:
@@ -826,7 +858,15 @@ class ClaudeCodeChatModel(BaseChatModel):
         tools, etc.) and are already available to the model through
         the framework's native path — bridging them via MCP is both
         redundant and broken.
+
+        With ``hand_back_tools`` they are offered too: the caller runs them.
         """
+        if self.hand_back_tools:
+            defined, refused = hand_back.define_tools(tools)
+            for name, reason in refused.items():
+                log.warning("Claude Code cannot be offered the tool %s: %s", name, reason)
+            return self.model_copy(update={"_handed_tools": defined}).bind(tool_choice=tool_choice, **kwargs)
+
         sdk_tools = []
         tool_names = []
         skipped: list[str] = []
@@ -895,22 +935,10 @@ class ClaudeCodeChatModel(BaseChatModel):
         schema: dict[str, Any],
     ) -> Callable[..., Any]:
         """Wrap LangChain tool as SDK tool function."""
-        props = schema.get("properties", {})
-        type_map = {
-            "string": str,
-            "integer": int,
-            "number": float,
-            "boolean": bool,
-            "array": list,
-            "object": dict,
-        }
+        # The SDK takes a full JSON schema, which keeps optional arguments optional.
+        schema = {"type": "object", "properties": {}, **schema}
 
-        param_types = {}
-        for name, prop in props.items():
-            json_type = prop.get("type", "string")
-            param_types[name] = type_map.get(json_type, str)
-
-        @sdk_tool(tool.name, tool.description or "", param_types)
+        @sdk_tool(tool.name, tool.description or "", schema)
         async def wrapped_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
                 # Call through the public Runnable API. ``ainvoke`` validates

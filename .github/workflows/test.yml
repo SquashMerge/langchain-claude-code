@@ -23,4 +23,17 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv python install ${{ matrix.python-version }}
       - run: uv sync --locked --all-extras --python ${{ matrix.python-version }}
-      - run: uv run --locked --all-extras pytest -q tests
+      - run: uv run --locked --all-extras --python ${{ matrix.python-version }} pytest -q tests
+
+  lowest:
+    name: pytest (lowest allowed versions)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv --python 3.11
+      # mcp 1 is allowed too, but only without hand_back_tools.
+      - run: uv pip install --resolution lowest-direct -e ".[dev,examples]" "mcp<2"
+      - run: .venv/bin/python -m pytest -q tests --ignore=tests/test_hand_back.py
+      - run: uv pip install --resolution lowest-direct -e ".[dev,examples]" "mcp>=2"
+      - run: .venv/bin/python -m pytest -q tests
