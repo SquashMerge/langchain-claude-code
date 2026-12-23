@@ -46,9 +46,10 @@ ENVIRONMENT = {
 # What a caller may choose. Others could bring in hooks, plugins, settings, folders or a saved conversation.
 CHOICES = (
     "model", "fallback_model", "thinking", "max_thinking_tokens", "effort", "betas", "max_turns", "max_budget_usd",
-    "task_budget", "disallowed_tools", "cwd", "cli_path", "user", "max_buffer_size", "stderr", "debug_stderr", "client_app",
+    "task_budget", "disallowed_tools", "cwd", "cli_path", "max_buffer_size", "stderr", "debug_stderr", "client_app",
 )
 ENDED = "the agent run that this model call belongs to has ended"
+LOST = "Claude Code went on without all tool results"
 USER = "The user writes:\n"
 REPLAY = "The conversation so far, one JSON object per line:\n"
 FORMAT = """
@@ -260,17 +261,19 @@ class _Session:
         async def end() -> AsyncIterator[dict[str, Any]]:
             yield {"type": "control_request", "request_id": "end", "request": {"subtype": "end_session"}}
 
-        # Without this Claude Code goes on with queued messages, and with an error for each open call.
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            await asyncio.wait_for(self.client.query(end()), END_SECONDS)
-        # asyncio.run cancels every task when it ends. The SDK then leaves the process as it is, so ask it again.
+        # A second cancel can come at any time, for example when asyncio.run ends. The SDK then leaves the
+        # process as it is, so start over.
         for _ in range(3):
             try:
+                # Without this Claude Code goes on with queued messages, and with an error for each open call.
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self.client.query(end()), END_SECONDS)
                 return await self.client.disconnect()
             except asyncio.CancelledError:
                 continue
             except Exception as error:
                 return log.warning("Claude Code did not close cleanly: %s", error)
+        log.warning("Claude Code may still be running: stopping it was interrupted three times")
 
     def stop(self) -> asyncio.Task[None]:
         """Have the process stopped. This goes on even if nobody waits for it: its timers keep the task alive."""
@@ -289,7 +292,7 @@ class _Session:
 
     def check_results(self) -> None:
         if self.due - self.started:  # nobody waits for the results of these calls
-            raise ClaudeCodeError("Claude Code went on without all tool results")
+            raise ClaudeCodeError(LOST)
 
     async def answer(self) -> tuple[AIMessage, sdk.ResultMessage | None]:
         """Read until the model wants tools to run or has finished."""
@@ -404,10 +407,15 @@ async def call_model(
             notes = [message for message in tail if isinstance(message, HumanMessage)]
             if added := options.system_prompt[len(session.options.system_prompt):].strip():
                 notes.insert(0, SystemMessage(added))
-            if notes:
-                await session.client.query("\n".join(map(_line, notes)))  # read together with the results
+            # If the process is gone, answer() finds the reason before anything that is added here.
+            with contextlib.suppress(sdk.CLIConnectionError):
+                if notes:
+                    await session.client.query("\n".join(map(_line, notes)))  # read together with the results
             for call_id in session.due:
-                session.result(call_id).set_result(results[call_id])
+                if session.result(call_id).cancelled():
+                    session.items.put_nowait(ClaudeCodeError(LOST))
+                else:
+                    session.result(call_id).set_result(results[call_id])
         answer, result = await session.answer()
         if answer.tool_calls and scope.lasting:
             key = answer.response_metadata[WAITING] = uuid.uuid4().hex

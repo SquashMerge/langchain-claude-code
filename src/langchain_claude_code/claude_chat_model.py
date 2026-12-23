@@ -687,7 +687,7 @@ class ClaudeCodeChatModel(BaseChatModel):
         if self.hand_back_tools:
             choice = kwargs.pop("tool_choice", None)
             choice = choice.get("type") if isinstance(choice, dict) else choice
-            if choice not in (None, "auto", "none"):
+            if choice not in (None, False, "auto", "none"):
                 messages = [*messages, LCSystemMessage("Answer with a tool call, not with text.")]
             answer, result = await hand_back.call_model(
                 messages, self._build_options(**kwargs), [] if choice == "none" else self._handed_tools,

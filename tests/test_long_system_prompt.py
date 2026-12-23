@@ -94,6 +94,12 @@ def test_the_file_is_utf_8_whatever_the_locale():
     assert done.stdout.strip() == ascii("caf\xe9 \u2026"), done.stderr
 
 
+def test_a_byte_that_is_not_utf_8_goes_through():
+    options = module.ClaudeAgentOptions(system_prompt=os.fsdecode(b"caf\xe9"))  # as a program reads a file name
+    with module._system_prompt_transport(options), open(options.system_prompt["path"], "rb") as file:
+        assert file.read() == b"caf\xe9"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_file_is_removed_when_the_cli_fails_to_start(stream):
     Client.fail = True

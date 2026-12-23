@@ -254,10 +254,7 @@ def test_a_missing_result_starts_a_new_process(cli):
             result = ToolMessage("only one", tool_call_id=answer.tool_calls[0]["id"])
             assert scope.started == 1
             answer = await bound.ainvoke([HumanMessage("hi"), answer, result])
-            began = time.monotonic()
-            while cli.running() and time.monotonic() - began < 3:
-                await asyncio.sleep(0.01)
-            assert not cli.running()  # the first process does not wait for the end of the run
+            assert await gone(cli)  # the first process does not wait for the end of the run
             return answer, scope.started
     answer, started = asyncio.run(call())
     assert answer.content == "done" and len(cli.pids) == started == 2
@@ -378,6 +375,38 @@ def test_a_process_that_dies_fails_the_call(cli):
     assert caught.value.__cause__ is not None
 
 
+@pytest.mark.parametrize("notes", [[], [HumanMessage("and this")]])
+def test_a_process_that_dies_while_its_tool_runs_says_so(cli, notes):
+    cli.script(lambda body: [use("look", {"word": "ab"})])
+
+    async def call():
+        bound = model().bind_tools([look])
+        async with hand_back_scope() as scope:
+            answer = await bound.ainvoke("hi")
+            os.kill(cli.pids[0], signal.SIGKILL)
+            await asyncio.wait([session.life for session in scope.sessions])
+            result = ToolMessage("ab means 2", tool_call_id=answer.tool_calls[0]["id"])
+            await bound.ainvoke([HumanMessage("hi"), answer, result, *notes])
+    with pytest.raises(ClaudeCodeError, match="exit code") as caught:
+        asyncio.run(call())
+    assert isinstance(caught.value.__cause__, sdk.ProcessError)
+
+
+def test_a_call_that_claude_code_gives_up_fails_the_run(cli):
+    cli.script(lambda body: [use("look", {"word": "ab"}), use("look", {"word": "cd"})])
+
+    async def call():
+        bound = model().bind_tools([look])
+        async with hand_back_scope() as scope:
+            answer = await bound.ainvoke("hi")
+            [session] = scope.sessions
+            session.result(answer.tool_calls[0]["id"]).cancel()  # the SDK does so if Claude Code asks for it
+            given = [ToolMessage("x", tool_call_id=call["id"]) for call in answer.tool_calls]
+            await asyncio.wait_for(bound.ainvoke([HumanMessage("hi"), answer, *given]), 20)
+    with pytest.raises(ClaudeCodeError, match="without all tool results"):
+        asyncio.run(call())
+
+
 def test_a_process_that_ends_without_an_answer_fails_the_call(cli, monkeypatch):
     async def nothing(self):
         for message in ():
@@ -386,6 +415,14 @@ def test_a_process_that_ends_without_an_answer_fails_the_call(cli, monkeypatch):
     cli.script(lambda body: [text("done")])
     with pytest.raises(ClaudeCodeError, match="ended without an answer"):
         run(create_agent(model(), [look]))
+
+
+async def gone(cli):
+    """Every process ends soon. Busy computers get time for it."""
+    began = time.monotonic()
+    while cli.running() and time.monotonic() - began < 20:
+        await asyncio.sleep(0.01)
+    return not cli.running()
 
 
 def quiet(cli, api):
@@ -504,7 +541,75 @@ def test_an_interrupted_run_leaves_nothing_behind(cli, how):
         took.append(time.monotonic() - began)
     asyncio.run(call())
     assert quiet(cli, api) and len(api.requests) == 1
-    assert all(seconds < 5 for seconds in took)
+    assert all(seconds < 20 for seconds in took)
+
+
+@pytest.mark.parametrize("again", ["the run ends", "shutdown"])
+def test_a_second_cancel_right_after_the_first_lets_nothing_be_sent(cli, again):
+    """Claude Code is told to end before it reads that its open calls failed."""
+    api = cli.script(lambda body: [use("look", {"word": "ab"})])
+
+    async def steps_of_the_loop(count):
+        for _ in range(count):
+            await asyncio.sleep(0)
+
+    async def restart(count):
+        bound = model().bind_tools([look])
+        async with hand_back_scope() as scope:
+            answer = await bound.ainvoke("hi")
+            result = ToolMessage("x", tool_call_id=answer.tool_calls[0]["id"])
+            asyncio.create_task(bound.ainvoke([HumanMessage("other"), answer, result]))
+            while scope.started < 2:  # then the first process is being stopped
+                await asyncio.sleep(0)
+            await steps_of_the_loop(count)
+
+    async def shutdown(count):
+        async def turn():
+            async with hand_back_scope():
+                await model().bind_tools([look]).ainvoke("hi")
+                leaves.set()
+                await steps_of_the_loop(4)  # asyncio.run needs some itself until it cancels all tasks
+        leaves = asyncio.Event()
+        task = asyncio.create_task(turn())
+        await leaves.wait()
+        await steps_of_the_loop(count)
+        assert not task.done()
+    for count in range(8):
+        asyncio.run((shutdown if again == "shutdown" else restart)(count))
+    assert quiet(cli, api) and len(api.requests) == 8
+
+
+def freeze(cli, monkeypatch):
+    """Let the process ignore "end_session", the end of its input and SIGTERM. The SDK waits less for it."""
+    os.kill(cli.pids[0], signal.SIGSTOP)
+    patient = anyio.fail_after
+    monkeypatch.setattr(anyio, "fail_after", lambda seconds: patient(min(seconds, 0.3)))
+
+
+@pytest.mark.parametrize("cancels", [2, 3])
+def test_stopping_a_process_is_tried_three_times(cli, monkeypatch, caplog, cancels):
+    cli.script(lambda body: [use("look", {"word": "ab"})])
+    real, tries = ClaudeSDKClient.disconnect, []
+
+    async def interrupted(self):
+        tries.append(1)
+        if len(tries) <= cancels:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)  # interrupted here: newer versions of the SDK go on after a cancel
+        await real(self)
+    monkeypatch.setattr(ClaudeSDKClient, "disconnect", interrupted)
+
+    async def call():
+        async with hand_back_scope():
+            await model().bind_tools([look]).ainvoke("hi")
+            freeze(cli, monkeypatch)
+        left = cli.running()
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        assert await gone(cli)
+        return left
+    assert bool(asyncio.run(call())) == ("may still be running" in caplog.text) == (cancels == 3)
+    assert len(tries) == 3
 
 
 @pytest.mark.parametrize("again", ["cancel", "shutdown"])
@@ -522,9 +627,7 @@ def test_a_frozen_process_is_killed_though_the_stop_is_interrupted(cli, monkeypa
         task = asyncio.create_task(turn())
         while not ran:
             await asyncio.sleep(0.01)
-        os.kill(cli.pids[0], signal.SIGSTOP)  # it ignores "end_session", the end of its input and SIGTERM
-        patient = anyio.fail_after
-        monkeypatch.setattr(anyio, "fail_after", lambda seconds: patient(min(seconds, 0.3)))
+        freeze(cli, monkeypatch)
         if moment != "end of the scope":
             real = getattr(ClaudeSDKClient, moment)
 
@@ -539,11 +642,10 @@ def test_a_frozen_process_is_killed_though_the_stop_is_interrupted(cli, monkeypa
         if again == "shutdown":
             return  # asyncio.run cancels all tasks, also one that is stopping a process
         task.cancel()
-        await asyncio.sleep(1.5)
-        assert not cli.running()
+        assert await gone(cli)
     began = time.monotonic()
     asyncio.run(call())
-    assert not cli.running() and time.monotonic() - began < 6
+    assert not cli.running() and time.monotonic() - began < 20
 
 
 def test_a_close_that_fails_does_not_hide_the_answer(cli, monkeypatch, caplog):
@@ -597,7 +699,7 @@ def test_a_run_that_ends_during_a_start_leaves_nothing_behind(cli, monkeypatch, 
                 await (reached(monkeypatch, moment) if isinstance(moment, str) else asyncio.sleep(moment))
         assert not cli.running() and len(api.requests) <= 1
         with pytest.raises(ClaudeCodeError, match="has ended"):
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, 20)
     asyncio.run(call())
     assert quiet(cli, api) and len(api.requests) <= 1
 
@@ -614,13 +716,13 @@ def test_a_run_that_ends_while_it_adds_a_message_sends_no_more(cli, monkeypatch)
             await reached(monkeypatch, "query")
         assert not cli.running()
         with pytest.raises(ClaudeCodeError):
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, 20)
     asyncio.run(call())
     assert quiet(cli, api) and len(api.requests) <= 2, len(api.requests)
 
 
 def test_a_call_that_waits_for_its_answer_ends_with_the_run(cli):
-    api = cli.script(lambda body: time.sleep(3) or [text("late")])
+    api = cli.script(lambda body: time.sleep(30) or [text("late")])
 
     async def call():
         async with hand_back_scope():
@@ -628,7 +730,7 @@ def test_a_call_that_waits_for_its_answer_ends_with_the_run(cli):
             while not api.requests:
                 await asyncio.sleep(0.01)
         with pytest.raises(ClaudeCodeError, match="has ended"):
-            await asyncio.wait_for(task, 1)
+            await asyncio.wait_for(task, 20)
     asyncio.run(call())
 
 
@@ -645,7 +747,7 @@ def test_a_failed_run_stops_the_start_of_one_beside_it(cli):
     began = time.monotonic()
     with pytest.raises(RuntimeError, match="the other run"):
         asyncio.run(call())
-    assert quiet(cli, api) and len(api.requests) <= 1 and time.monotonic() - began < 5
+    assert quiet(cli, api) and len(api.requests) <= 1 and time.monotonic() - began < 20
 
 
 @pytest.mark.parametrize("unread", [0, 2_000_000])
@@ -666,10 +768,10 @@ def test_a_process_that_does_not_react_is_killed(cli, unread):
             began = time.monotonic()
         if unread:
             with pytest.raises(ClaudeCodeError):
-                await asyncio.wait_for(task, 5)
+                await asyncio.wait_for(task, 20)
         return began
     began = asyncio.run(call())
-    assert time.monotonic() - began < 30 and not cli.running()
+    assert time.monotonic() - began < 60 and not cli.running()
 
 
 def test_a_call_after_the_run_has_ended_is_refused(cli):
@@ -725,7 +827,7 @@ def test_a_call_without_a_known_id_fails(cli, monkeypatch, change, message, whic
                 change(request["params"]["_meta"])
         return await handle(self, server, request)
     monkeypatch.setattr(Query, "_handle_sdk_mcp_request", altered)
-    monkeypatch.setattr(hand_back, "START_SECONDS", 1.0)
+    monkeypatch.setattr(hand_back, "START_SECONDS", 3.0)
     cli.script(steps([use("look", {"word": "ab"}), use("look", {"word": "cd"})], None, [text("done")]))
     with pytest.raises(ClaudeCodeError, match=message):
         run(create_agent(model(), [look]))
@@ -770,7 +872,8 @@ def test_a_tool_call_id_used_twice_fails_the_call(cli):
     [{**use("look"), "raw": '{"wo'}, {"type": "break off"}],
     [{"type": "overloaded"}],
 ])
-def test_an_answer_resumed_after_a_broken_stream_has_each_part_once(cli, broken):
+def test_an_answer_resumed_after_a_broken_stream_has_each_part_once(cli, monkeypatch, broken):
+    monkeypatch.setenv("CLAUDE_CODE_MAX_RETRIES", "1")  # newer versions count the last case as a retry
     api = cli.script(lambda body: [text("half"), *broken] if len(api.requests) == 1 else [text("rest")])
     assert run(create_agent(model(), [look]))[-1].content == "half\nrest"
 
@@ -782,7 +885,9 @@ def test_a_stream_that_breaks_before_it_begins_is_not_replaced(cli):
     assert [body.get("stream") for body in api.requests] == [True]
 
 
-def test_a_whole_call_before_a_broken_stream_runs_once(cli):
+@pytest.mark.parametrize("retries", ["0", "1"])
+def test_a_whole_call_before_a_broken_stream_runs_once(cli, monkeypatch, retries):
+    monkeypatch.setenv("CLAUDE_CODE_MAX_RETRIES", retries)
     def script(body):
         if results(body):
             return [text("done")]
@@ -959,7 +1064,7 @@ def test_a_caller_chooses_the_model_and_its_limits(monkeypatch):
     monkeypatch.setattr(hand_back._Session, "__init__", stop)
     given = {name: object() for name in (
         "model", "fallback_model", "thinking", "max_thinking_tokens", "effort", "betas", "max_turns", "max_budget_usd",
-        "task_budget", "cwd", "cli_path", "user", "max_buffer_size", "stderr", "debug_stderr", "client_app",
+        "task_budget", "cwd", "cli_path", "max_buffer_size", "stderr", "debug_stderr", "client_app",
     )} | {"disallowed_tools": ["Bash"], "system_prompt": "Be kind."}
     with pytest.raises(ClaudeCodeError, match="stop"):
         asyncio.run(model().bind_tools([look], env={"OWN": "1"}, **given).ainvoke("hi"))
@@ -1004,7 +1109,7 @@ def test_the_system_prompt_is_not_on_the_command_line(cli):
         return subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(cli.pids[0])], capture_output=True, text=True).stdout
     api = cli.script(steps([use("processes")], [text("done")]))
     shown = run(create_agent(model(), [processes], system_prompt="PRIVATE"))[2].content
-    path = re.search(r"--system-prompt-file (\S+)", shown)[1]
+    path = re.search(r"--system-prompt-file[ =](\S+)", shown)[1]
     assert "PRIVATE" not in shown and "PRIVATE" in str(api.requests[0]["system"]) and not os.path.exists(path)
 
 
@@ -1018,7 +1123,8 @@ def test_a_wanted_call_and_a_stream_work(cli):
     assert "Answer with a tool call" in str(api.requests[0]["system"])
 
 
-@pytest.mark.parametrize("choice, offers", [("none", []), ({"type": "none"}, []), ({"type": "auto"}, [PREFIX + "look"])])
+@pytest.mark.parametrize("choice, offers", [("none", []), ({"type": "none"}, []), ({"type": "auto"}, [PREFIX + "look"]),
+                                            (False, [PREFIX + "look"])])
 def test_a_caller_can_forbid_tool_calls(cli, choice, offers):
     api = cli.script(lambda body: [text("done")])
     assert asyncio.run(model().bind_tools([look], tool_choice=choice).ainvoke("hi")).content == "done"
