@@ -202,24 +202,22 @@ def _generation_info_from_result(msg: "ResultMessage") -> dict[str, Any]:
     return info
 
 
-# Linux refuses to start a process when any single argument is longer than
-# 128 KiB, and the SDK passes a string system prompt as one argument.
-_MAX_SYSTEM_PROMPT_ARGUMENT_BYTES = 100_000
-
-
 @contextlib.contextmanager
 def _system_prompt_transport(options: ClaudeAgentOptions) -> Iterator[None]:
-    """Pass a long system prompt to the CLI in a private file while it runs."""
+    """Pass the system prompt to the CLI in a private file while it runs.
+
+    The SDK would make it an argument. Other users can see those, and Linux
+    refuses to start a process with an argument longer than 128 KiB.
+    """
     prompt = options.system_prompt
-    data = os.fsencode(prompt) if isinstance(prompt, str) else b""
-    if len(data) <= _MAX_SYSTEM_PROMPT_ARGUMENT_BYTES:
+    if not prompt or not isinstance(prompt, str):
         yield
         return
     # mkstemp creates the file readable by this user only.
     descriptor, path = tempfile.mkstemp(prefix="claude-system-prompt-", suffix=".txt")
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
+            handle.write(os.fsencode(prompt))
         options.system_prompt = {"type": "file", "path": path}
         yield
     finally:
@@ -690,7 +688,7 @@ class ClaudeCodeChatModel(BaseChatModel):
             if kwargs.pop("tool_choice", None) not in (None, "auto", "none"):
                 messages = [*messages, LCSystemMessage("Answer with a tool call, not with text.")]
             answer, result = await hand_back.call_model(
-                messages, self._build_options(**kwargs), self._handed_tools, self._convert_messages, _system_prompt_transport
+                messages, self._build_options(**kwargs), self._handed_tools, _system_prompt_transport
             )
             # LangChain's summarization reads the usage only if this names the same provider.
             answer.response_metadata["model_provider"] = self._get_ls_params().get("ls_provider")
