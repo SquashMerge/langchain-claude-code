@@ -23,4 +23,4 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv python install ${{ matrix.python-version }}
       - run: uv sync --locked --all-extras --python ${{ matrix.python-version }}
-      - run: uv run --locked --all-extras pytest -q tests
+      - run: uv run --locked --all-extras --python ${{ matrix.python-version }} pytest -q tests
