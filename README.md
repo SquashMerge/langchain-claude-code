@@ -124,10 +124,14 @@ async with hand_back_scope():
 Put `hand_back_scope()` around each agent run. One Claude Code process then answers all steps
 of the run, and every process is stopped when the block ends. Without it each step starts a new
 process that reads the conversation as text; this is also what happens if earlier messages,
-tools, the system prompt or model options change during the run. Text added to the end of the
-system prompt is passed on to the waiting process. The object that `async with` returns counts
+tools, the system prompt or model options change during the run. Lines added to the end of the
+system prompt are passed on to the waiting process. The object that `async with` returns counts
 the processes in `started` and lists calls to tools that were not offered in `refused`, also
 those of sub-agents.
+
+A conversation that is read as text, and everything added during a run, is written as one JSON
+object per message, with its role and its text. So no text in a message can pass for another
+message. A short note at the end of the system prompt explains this to the model.
 
 This mode needs `mcp` 2 and Claude Code 2.1.296 or newer; older versions are refused with an
 error. `define_tools(tools)` tells you which tools cannot be offered, and why.
@@ -137,9 +141,11 @@ What is different in this mode:
 - Only bound tools are offered. Built-in tools, settings files, `CLAUDE.md`, memory, hooks and
   other MCP servers are off, and `permission_mode` and `allowed_tools` have no effect.
 - Each step arrives as one whole message; there is no partial text while the model writes.
+- The model reads the result of a failed tool as text that begins with "The tool call failed:".
 - `usage_metadata` counts each step once. `total_cost_usd` comes only with the final answer and
   covers all steps of that process.
-- Failures raise `ClaudeCodeError`, with the HTTP status in `status_code` if there is one. If a
+- Every failure of a model call raises `ClaudeCodeError`, with the original error as its cause
+  and the HTTP status in `status_code` if there is one. If a
   usage limit of the subscription is used up, `resets_at` has the Unix time at which it resets.
 - Claude Code does not shorten a long conversation by itself, because its summary could leave out
   text that was added to the instructions during the run. Use LangChain's `SummarizationMiddleware`
@@ -147,10 +153,13 @@ What is different in this mode:
   the error is also LangChain's `ContextOverflowError`.
 - If the model calls a tool that was not offered, Claude Code tells the model so itself. The
   name is logged and listed in `response_metadata["refused_tool_calls"]`.
-- Conversations are not saved to disk by Claude Code.
+- If the model's answer ends with a refusal, none of its tool calls is handed back.
+- Claude Code does not save the conversation to disk. The one exception is in the known limits.
 
 Known limits:
 
+- Claude Code saves a tool result of more than 500,000 characters in its configuration folder, and
+  the model gets only a note about it. Shorten such results in your agent.
 - Without summarization in your agent, a conversation that fills the context window ends with an
   error.
 - Each waiting process needs about 130 MB of memory.
@@ -159,7 +168,8 @@ Known limits:
 - Claude Code adds a short note about its environment (folder, system, model, date) to the
   instructions.
 - Images in user messages reach the model only as `[image]`. Images in tool results arrive, but
-  not again after a new process has read the conversation as text.
+  not again after a new process has read the conversation as text. Other files, such as PDFs,
+  reach the model only as `[file]` in a user message and as JSON text in a tool result.
 
 ### Streaming
 

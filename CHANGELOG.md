@@ -13,6 +13,8 @@
 
 ### Changed for everybody
 
+- The system prompt always goes to Claude Code in a private temporary file. Until now a short one
+  was on the command line, where other users of the computer can read it.
 - Optional tool arguments stay optional. Until now the model was told that every argument is
   required.
 - Prompts are sent as they are. Until now Claude Code added the content of a file to the prompt
