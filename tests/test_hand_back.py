@@ -926,7 +926,7 @@ def test_the_system_prompt_is_not_on_the_command_line(cli):
     @tool
     def processes() -> str:
         """List."""
-        return subprocess.run(["ps", "-o", "args=", "-p", str(cli.pids[0])], capture_output=True, text=True).stdout
+        return subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(cli.pids[0])], capture_output=True, text=True).stdout
     api = cli.script(steps([use("processes")], [text("done")]))
     shown = run(create_agent(model(), [processes], system_prompt="PRIVATE"))[2].content
     path = re.search(r"--system-prompt-file (\S+)", shown)[1]
