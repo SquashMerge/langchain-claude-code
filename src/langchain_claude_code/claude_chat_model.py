@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import inspect
 import logging
+import os
 import queue
+import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
@@ -196,6 +199,32 @@ def _generation_info_from_result(msg: "ResultMessage") -> dict[str, Any]:
     if msg.usage:
         info["usage"] = msg.usage
     return info
+
+
+# Linux refuses to start a process when any single argument is longer than
+# 128 KiB, and the SDK passes a string system prompt as one argument.
+_MAX_SYSTEM_PROMPT_ARGUMENT_BYTES = 100_000
+
+
+@contextlib.contextmanager
+def _system_prompt_transport(options: ClaudeAgentOptions) -> Iterator[None]:
+    """Pass a long system prompt to the CLI in a private file while it runs."""
+    prompt = options.system_prompt
+    data = os.fsencode(prompt) if isinstance(prompt, str) else b""
+    if len(data) <= _MAX_SYSTEM_PROMPT_ARGUMENT_BYTES:
+        yield
+        return
+    # mkstemp creates the file readable by this user only.
+    descriptor, path = tempfile.mkstemp(prefix="claude-system-prompt-", suffix=".txt")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        options.system_prompt = {"type": "file", "path": path}
+        yield
+    finally:
+        options.system_prompt = prompt
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
 
 
 class ClaudeCodeChatModel(BaseChatModel):
@@ -589,22 +618,23 @@ class ClaudeCodeChatModel(BaseChatModel):
         generation_info: dict[str, Any] = {}
         tool_results_token = self._tool_results_var.set([])
 
-        async with ClaudeSDKClient(options=options) as client:
-            await client.query(prompt)
+        with _system_prompt_transport(options):
+            async with ClaudeSDKClient(options=options) as client:
+                await client.query(prompt)
 
-            async for msg in client.receive_response():
-                if isinstance(msg, AssistantMessage):
-                    text, tool_calls, tool_results = self._parse_assistant_message(msg)
-                    if text:
-                        all_text.append(text)
-                        if run_manager:
-                            await run_manager.on_llm_new_token(text)
-                    all_tool_calls.extend(tool_calls)
-                    all_tool_results.extend(tool_results)
+                async for msg in client.receive_response():
+                    if isinstance(msg, AssistantMessage):
+                        text, tool_calls, tool_results = self._parse_assistant_message(msg)
+                        if text:
+                            all_text.append(text)
+                            if run_manager:
+                                await run_manager.on_llm_new_token(text)
+                        all_tool_calls.extend(tool_calls)
+                        all_tool_results.extend(tool_results)
 
-                elif isinstance(msg, ResultMessage):
-                    self._last_result = msg
-                    generation_info = _generation_info_from_result(msg)
+                    elif isinstance(msg, ResultMessage):
+                        self._last_result = msg
+                        generation_info = _generation_info_from_result(msg)
 
         captured = self._tool_results_var.get()
         if captured:
@@ -739,41 +769,42 @@ class ClaudeCodeChatModel(BaseChatModel):
         tool_calls_buffer: list[dict[str, Any]] = []
         tool_results_buffer: list[dict[str, Any]] = []
 
-        async with ClaudeSDKClient(options=options) as client:
-            await client.query(prompt)
+        with _system_prompt_transport(options):
+            async with ClaudeSDKClient(options=options) as client:
+                await client.query(prompt)
 
-            async for msg in client.receive_response():
-                if isinstance(msg, AssistantMessage):
-                    text, tool_calls, tool_results = self._parse_assistant_message(msg)
+                async for msg in client.receive_response():
+                    if isinstance(msg, AssistantMessage):
+                        text, tool_calls, tool_results = self._parse_assistant_message(msg)
 
-                    if text:
-                        chunk = ChatGenerationChunk(
-                            message=AIMessageChunk(content=text)
+                        if text:
+                            chunk = ChatGenerationChunk(
+                                message=AIMessageChunk(content=text)
+                            )
+                            if run_manager:
+                                await run_manager.on_llm_new_token(text, chunk=chunk)
+                            yield chunk
+
+                        tool_calls_buffer.extend(tool_calls)
+                        tool_results_buffer.extend(tool_results)
+
+                    elif isinstance(msg, ResultMessage):
+                        self._last_result = msg
+
+                        generation_info: dict[str, Any] = (
+                            _generation_info_from_result(msg)
                         )
-                        if run_manager:
-                            await run_manager.on_llm_new_token(text, chunk=chunk)
-                        yield chunk
+                        if tool_calls_buffer:
+                            generation_info["internal_tool_calls"] = tool_calls_buffer
+                        if tool_results_buffer:
+                            generation_info["internal_tool_results"] = tool_results_buffer
+                        if tool_events:
+                            generation_info["tool_events"] = tool_events
 
-                    tool_calls_buffer.extend(tool_calls)
-                    tool_results_buffer.extend(tool_results)
-
-                elif isinstance(msg, ResultMessage):
-                    self._last_result = msg
-
-                    generation_info: dict[str, Any] = (
-                        _generation_info_from_result(msg)
-                    )
-                    if tool_calls_buffer:
-                        generation_info["internal_tool_calls"] = tool_calls_buffer
-                    if tool_results_buffer:
-                        generation_info["internal_tool_results"] = tool_results_buffer
-                    if tool_events:
-                        generation_info["tool_events"] = tool_events
-
-                    yield ChatGenerationChunk(
-                        message=AIMessageChunk(content="", chunk_position="last"),
-                        generation_info=generation_info,
-                    )
+                        yield ChatGenerationChunk(
+                            message=AIMessageChunk(content="", chunk_position="last"),
+                            generation_info=generation_info,
+                        )
 
     def bind_tools(
         self,
