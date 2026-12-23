@@ -334,6 +334,30 @@ def quiet(cli, api):
     return not cli.running() and len(api.requests) == count
 
 
+@pytest.mark.parametrize("limit, status, used, known", [
+    pytest.param("five_hour", "rejected", "0.98", True, marks=pytest.mark.skipif(  # used up
+        "2.1.296" in os.environ.get("HAND_BACK_TEST_CLI", ""), reason="does not tell the status of one limit")),
+    ("five_hour", "allowed", "1", True),  # used up, as older versions of Claude Code show it
+    ("seven_day_opus", "allowed", "0.3", True),  # one model's limit; the others have room
+    ("five_hour", "allowed", "0.3", False),  # a short limit on requests
+    (None, None, None, False),  # the same, without a word on the subscription
+])
+def test_a_used_up_limit_says_when_it_resets(cli, monkeypatch, limit, status, used, known):
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "fake")  # only a subscription has these limits
+    resets_at = int(time.time()) + 7200
+    prefix = "anthropic-ratelimit-unified-"
+    headers = {
+        "status": status, "reset": resets_at, "representative-claim": limit,
+        "5h-status": status, "5h-reset": resets_at, "5h-utilization": used,
+    }
+    cli.script(lambda body: (429, {prefix + name: str(value) for name, value in headers.items()} if limit else {})
+               if results(body) else [use("look", {"word": "ab"})])
+    with pytest.raises(ClaudeCodeError) as caught:
+        run(create_agent(model(), [look]))
+    assert caught.value.status_code == 429 and caught.value.resets_at == (resets_at if known else None)
+
+
 def test_a_failing_tool_ends_the_run_and_the_process(cli):
     api = cli.script(lambda body: [use("broken")])
     with pytest.raises(RuntimeError, match="the tool broke"):

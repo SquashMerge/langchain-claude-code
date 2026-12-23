@@ -43,11 +43,15 @@ ROLE_LINE = re.compile(r"^(?=[^\S\n]*(?:Human|Assistant|Tool)\b[^\n:]*:)", re.MU
 
 
 class ClaudeCodeError(RuntimeError):
-    """A model call through Claude Code failed."""
+    """A model call through Claude Code failed.
 
-    def __init__(self, message: str, status_code: int | None = None) -> None:
+    ``resets_at`` is set if a usage limit is used up: the Unix time at which it
+    resets. A 429 without it is a short rate limit, or Claude Code gave no time.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None, resets_at: int | None = None) -> None:
         super().__init__(message)
-        self.status_code = status_code
+        self.status_code, self.resets_at = status_code, resets_at
 
 
 def require_mcp() -> None:
@@ -121,6 +125,13 @@ def _usage(messages: list[dict[str, Any]]) -> UsageMetadata:
         input_tokens=given, output_tokens=output, total_tokens=given + output,
         input_token_details={"cache_read": read, "cache_creation": created},
     )
+
+
+def _limit_reset(info: sdk.RateLimitInfo) -> int | None:
+    """When a used-up limit resets. Claude Code reports every 429 as "rejected", also a short one."""
+    window = (info.raw.get("unifiedWindows") or {}).get(info.rate_limit_type) or {"status": "rejected"}
+    used_up = window.get("status") == "rejected" or (window.get("utilization") or 0) >= 1
+    return info.resets_at if info.status == "rejected" and used_up else None
 
 
 class HandBackScope:
@@ -234,7 +245,7 @@ class _Session:
         calls: dict[str, dict[str, Any]] = {}
         refused: list[str] = []
         usages: list[dict[str, Any]] = []
-        result = model = None
+        result = model = resets_at = None
         streaming = False
         while result is None:
             unknown = self.started - self.sent
@@ -277,8 +288,11 @@ class _Session:
                                 self.scope.refused.append(block.name[:128])
                             else:
                                 calls[block.id] = {"name": name, "args": block.input, "id": block.id, "type": "tool_call"}
+                case sdk.RateLimitEvent(rate_limit_info=rate):
+                    resets_at = _limit_reset(rate)
                 case sdk.ResultMessage(is_error=True):
-                    raise ClaudeCodeError(item.result or "; ".join(item.errors or []) or item.subtype, item.api_error_status)
+                    reason = item.result or "; ".join(item.errors or []) or item.subtype
+                    raise ClaudeCodeError(reason, item.api_error_status, resets_at)
                 case sdk.ResultMessage():
                     result = item
         info: dict[str, Any] = {"finish_reason": "tool_calls", "model_name": model}

@@ -32,7 +32,7 @@ def results(body):
 
 
 class FakeApi:
-    """Calls ``script(body)`` per request; it returns blocks, or an HTTP status."""
+    """Calls ``script(body)`` per request; it returns blocks, or an HTTP status with or without headers."""
 
     def __init__(self, script):
         self.requests, self.times = [], []
@@ -42,11 +42,13 @@ class FakeApi:
             def log_message(self, *args):
                 pass
 
-            def reply(self, status, value):
+            def reply(self, status, value, headers={}):
                 data = json.dumps(value).encode()
                 self.send_response(status)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
+                for name, header in headers.items():
+                    self.send_header(name, header)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -65,7 +67,10 @@ class FakeApi:
                 outer.times.append(time.monotonic())
                 blocks = script(body)
                 if isinstance(blocks, int):
-                    return self.reply(blocks, {"type": "error", "error": {"type": "api_error", "message": "scripted"}})
+                    blocks = blocks, {}
+                if isinstance(blocks, tuple):
+                    error = {"type": "error", "error": {"type": "api_error", "message": "scripted"}}
+                    return self.reply(blocks[0], error, blocks[1])
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()

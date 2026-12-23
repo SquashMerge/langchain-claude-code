@@ -139,7 +139,8 @@ What is different in this mode:
 - Each step arrives as one whole message; there is no partial text while the model writes.
 - `usage_metadata` counts each step once. `total_cost_usd` comes only with the final answer and
   covers all steps of that process.
-- Failures raise `ClaudeCodeError`, with the HTTP status in `status_code` if there is one.
+- Failures raise `ClaudeCodeError`, with the HTTP status in `status_code` if there is one. If a
+  usage limit of the subscription is used up, `resets_at` has the Unix time at which it resets.
 - If the model calls a tool that was not offered, Claude Code tells the model so itself. The
   name is logged and listed in `response_metadata["refused_tool_calls"]`.
 - Conversations are not saved to disk by Claude Code.

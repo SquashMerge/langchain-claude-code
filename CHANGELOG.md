@@ -7,7 +7,8 @@
 - `hand_back_tools=True`: the model returns `tool_calls` and Claude Code waits while the calling
   agent runs them. Tools with injected runtime arguments work, and agent middleware sees every
   call. Off by default. See "Handing Tool Calls Back" in the README.
-- `hand_back_scope()`, `define_tools()` and `ClaudeCodeError` for this mode.
+- `hand_back_scope()`, `define_tools()` and `ClaudeCodeError` for this mode. The error says when a
+  used-up usage limit resets.
 
 ### Changed for everybody
 
