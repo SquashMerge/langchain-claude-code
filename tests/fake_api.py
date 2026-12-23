@@ -32,10 +32,12 @@ def results(body):
 
 
 class FakeApi:
-    """Calls ``script(body)`` per request; it returns blocks, or an HTTP status with or without headers."""
+    """Calls ``script(body)`` per request; it returns blocks, or an HTTP status, or a
+    tuple of status, headers and message.
+    """
 
     def __init__(self, script):
-        self.requests, self.times = [], []
+        self.requests, self.times, self.input_tokens = [], [], 100
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -69,20 +71,24 @@ class FakeApi:
                 if isinstance(blocks, int):
                     blocks = blocks, {}
                 if isinstance(blocks, tuple):
-                    error = {"type": "error", "error": {"type": "api_error", "message": "scripted"}}
-                    return self.reply(blocks[0], error, blocks[1])
+                    status, headers, *said = blocks
+                    kind = "invalid_request_error" if status == 400 else "api_error"
+                    error = {"type": kind, "message": said[0] if said else "scripted"}
+                    return self.reply(status, {"type": "error", "error": error}, headers)
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
                 self.event("message_start", message={
                     "id": f"msg_{next(_ids)}", "type": "message", "role": "assistant", "model": body["model"],
                     "content": [], "stop_reason": None, "stop_sequence": None,
-                    "usage": {"input_tokens": 100, "cache_read_input_tokens": 20,
+                    "usage": {"input_tokens": outer.input_tokens, "cache_read_input_tokens": 20,
                               "cache_creation_input_tokens": 3, "output_tokens": 1},
                 })
                 for index, block in enumerate(blocks):
                     if block["type"] == "break off":
                         return
+                    if block["type"] == "window full":
+                        break
                     if block["type"] == "overloaded":
                         return self.event("error", error={"type": "overloaded_error", "message": "Overloaded"})
                     if block["type"] == "text":
@@ -95,6 +101,8 @@ class FakeApi:
                     self.event("content_block_delta", index=index, delta=delta)
                     self.event("content_block_stop", index=index)
                 reason = "tool_use" if any(block["type"] == "tool_use" for block in blocks) else "end_turn"
+                if blocks[-1]["type"] == "window full":
+                    reason = "model_context_window_exceeded"
                 self.event("message_delta", delta={"stop_reason": reason, "stop_sequence": None}, usage={"output_tokens": 7})
                 self.event("message_stop")
 

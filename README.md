@@ -141,12 +141,18 @@ What is different in this mode:
   covers all steps of that process.
 - Failures raise `ClaudeCodeError`, with the HTTP status in `status_code` if there is one. If a
   usage limit of the subscription is used up, `resets_at` has the Unix time at which it resets.
+- Claude Code does not shorten a long conversation by itself, because its summary could leave out
+  text that was added to the instructions during the run. Use LangChain's `SummarizationMiddleware`
+  with a trigger below the context window of the model. If the conversation does not fit anyway,
+  the error is also LangChain's `ContextOverflowError`.
 - If the model calls a tool that was not offered, Claude Code tells the model so itself. The
   name is logged and listed in `response_metadata["refused_tool_calls"]`.
 - Conversations are not saved to disk by Claude Code.
 
 Known limits:
 
+- Without summarization in your agent, a conversation that fills the context window ends with an
+  error.
 - Each waiting process needs about 130 MB of memory.
 - If the host program is killed so that it cannot clean up, Claude Code goes on by itself for a
   moment: it tells the model that the tools fail until the model gives up. No tool runs.

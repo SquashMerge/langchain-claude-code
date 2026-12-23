@@ -12,8 +12,9 @@ from claude_agent_sdk._internal.query import Query
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from fake_api import PREFIX, FakeApi, results, text, use
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain.tools import ToolRuntime
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
@@ -356,6 +357,35 @@ def test_a_used_up_limit_says_when_it_resets(cli, monkeypatch, limit, status, us
     with pytest.raises(ClaudeCodeError) as caught:
         run(create_agent(model(), [look]))
     assert caught.value.status_code == 429 and caught.value.resets_at == (resets_at if known else None)
+
+
+def test_a_long_conversation_is_left_to_the_caller(cli, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "100000")  # it would shorten from about 70,000 tokens
+
+    def answer(body):
+        api.input_tokens = 50_000 * (len(results(body)) + 1)
+        if not body.get("tools"):
+            return [text("SHORTENED")]
+        if "SHORTENED" in str(body["messages"]):
+            return [text("done")]
+        return [use("look", {"word": "ab" * len(api.requests)})]
+
+    api = cli.script(answer)
+    shorten = SummarizationMiddleware(model(), trigger=("tokens", 190_000), keep=("messages", 2))
+    messages = run(create_agent(model(), [look], middleware=[shorten]), "FIRST")
+    assert messages[-1].content == "done" and len(ran) == 4
+    asked = [body for body in api.requests if body.get("tools")]
+    assert len(api.requests) == 6 and all("FIRST" in str(body["messages"]) for body in asked[:4])
+
+
+@pytest.mark.parametrize("answer", [
+    (400, {}, "prompt is too long: 205123 tokens > 200000 maximum"), [text("I beg"), {"type": "window full"}],
+])
+def test_a_conversation_that_does_not_fit_raises_the_error_for_that(cli, answer):
+    cli.script(lambda body: answer)
+    with pytest.raises(ContextOverflowError) as caught:
+        run(create_agent(model(), [look]))
+    assert isinstance(caught.value, ClaudeCodeError)
 
 
 def test_a_failing_tool_ends_the_run_and_the_process(cli):

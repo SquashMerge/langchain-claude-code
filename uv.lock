@@ -1152,7 +1152,7 @@ requires-dist = [
     { name = "deepagents", marker = "extra == 'examples'", specifier = ">=0.2.8" },
     { name = "langchain", marker = "extra == 'examples'", specifier = ">=1.1.0" },
     { name = "langchain-community", marker = "extra == 'examples'", specifier = ">=0.4.1" },
-    { name = "langchain-core", specifier = ">=1.1,<2" },
+    { name = "langchain-core", specifier = ">=1.2.10,<2" },
     { name = "langgraph", marker = "extra == 'dev'", specifier = ">=0.2" },
     { name = "mcp", specifier = ">=1.23,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },

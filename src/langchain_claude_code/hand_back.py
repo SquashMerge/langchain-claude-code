@@ -19,6 +19,7 @@ from importlib.metadata import version
 from typing import Any
 
 import claude_agent_sdk as sdk
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.ai import UsageMetadata
 from langchain_core.utils.function_calling import convert_to_openai_tool
@@ -37,6 +38,7 @@ ENVIRONMENT = {
     "MCP_TOOL_TIMEOUT": str(7 * 24 * 60 * 60 * 1000),  # the caller limits how long a tool runs
     "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",  # only a streamed message shows its end
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # its own memory files are not settings
+    "DISABLE_AUTO_COMPACT": "1",  # its summary could drop added instructions; the caller shortens
 }
 # A line in a message that reads like the start of another one in a replay.
 ROLE_LINE = re.compile(r"^(?=[^\S\n]*(?:Human|Assistant|Tool)\b[^\n:]*:)", re.MULTILINE)
@@ -52,6 +54,10 @@ class ClaudeCodeError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None, resets_at: int | None = None) -> None:
         super().__init__(message)
         self.status_code, self.resets_at = status_code, resets_at
+
+
+class ClaudeCodeContextError(ClaudeCodeError, ContextOverflowError):
+    """The conversation no longer fits. LangChain's summarization shortens it and tries again."""
 
 
 def require_mcp() -> None:
@@ -292,7 +298,8 @@ class _Session:
                     resets_at = _limit_reset(rate)
                 case sdk.ResultMessage(is_error=True):
                     reason = item.result or "; ".join(item.errors or []) or item.subtype
-                    raise ClaudeCodeError(reason, item.api_error_status, resets_at)
+                    full = re.search("prompt is too long|context window limit", reason, re.IGNORECASE)
+                    raise (ClaudeCodeContextError if full else ClaudeCodeError)(reason, item.api_error_status, resets_at)
                 case sdk.ResultMessage():
                     result = item
         info: dict[str, Any] = {"finish_reason": "tool_calls", "model_name": model}

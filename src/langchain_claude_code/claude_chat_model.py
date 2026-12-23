@@ -692,6 +692,8 @@ class ClaudeCodeChatModel(BaseChatModel):
             answer, result = await hand_back.call_model(
                 messages, self._build_options(**kwargs), self._handed_tools, self._convert_messages, _system_prompt_transport
             )
+            # LangChain's summarization reads the usage only if this names the same provider.
+            answer.response_metadata["model_provider"] = self._get_ls_params().get("ls_provider")
             if result is not None:
                 answer.response_metadata |= _generation_info_from_result(result)
                 answer.response_metadata.pop("usage", None)  # the total of all steps
