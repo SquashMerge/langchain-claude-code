@@ -167,6 +167,15 @@ def test_without_a_scope_each_step_reads_the_conversation_as_text(cli):
     assert len(cli.pids) == 2 and len(ran) == 1 and len(api.requests) == 2
 
 
+def test_a_call_without_a_scope_ends_with_its_process(cli):
+    cli.script(lambda body: [use("look", {"word": "ab"})])
+
+    async def call():
+        assert (await model().bind_tools([look]).ainvoke("hi")).tool_calls
+        assert cli.pids and not cli.running()
+    asyncio.run(call())
+
+
 def test_runs_with_the_same_call_ids_do_not_mix(cli):
     def script(body):
         who = "anna" if "anna" in str(body["messages"][0]) else "bert"
@@ -241,7 +250,12 @@ def test_a_missing_result_starts_a_new_process(cli):
             answer = await bound.ainvoke([HumanMessage("hi")])
             result = ToolMessage("only one", tool_call_id=answer.tool_calls[0]["id"])
             assert scope.started == 1
-            return await bound.ainvoke([HumanMessage("hi"), answer, result]), scope.started
+            answer = await bound.ainvoke([HumanMessage("hi"), answer, result])
+            began = time.monotonic()
+            while cli.running() and time.monotonic() - began < 3:
+                await asyncio.sleep(0.01)
+            assert not cli.running()  # the first process does not wait for the end of the run
+            return answer, scope.started
     answer, started = asyncio.run(call())
     assert answer.content == "done" and len(cli.pids) == started == 2
 
@@ -359,6 +373,16 @@ def test_a_process_that_dies_fails_the_call(cli):
     with pytest.raises(ClaudeCodeError, match="exit code") as caught:
         run(create_agent(model(), [kill]))
     assert caught.value.__cause__ is not None
+
+
+def test_a_process_that_ends_without_an_answer_fails_the_call(cli, monkeypatch):
+    async def nothing(self):
+        for message in ():
+            yield message
+    monkeypatch.setattr(ClaudeSDKClient, "receive_messages", nothing)
+    cli.script(lambda body: [text("done")])
+    with pytest.raises(ClaudeCodeError, match="ended without an answer"):
+        run(create_agent(model(), [look]))
 
 
 def quiet(cli, api):
@@ -648,8 +672,8 @@ def test_a_call_after_the_run_has_ended_is_refused(cli):
     assert cli.pids == []
 
 
-def test_a_run_that_ends_during_a_restart_starts_no_process(cli):
-    cli.script(lambda body: [use("look", {"word": "ab"})])
+def test_a_run_that_ends_during_a_restart_sends_nothing(cli):
+    api = cli.script(lambda body: [use("look", {"word": "ab"})])
 
     async def call():
         bound = model().bind_tools([look])
@@ -662,7 +686,7 @@ def test_a_run_that_ends_during_a_restart_starts_no_process(cli):
         with pytest.raises(ClaudeCodeError, match="has ended"):
             await restart
     asyncio.run(call())
-    assert len(cli.pids) == 1 and not cli.running()
+    assert quiet(cli, api) and len(api.requests) == 1
 
 
 @pytest.mark.parametrize("change, message", [

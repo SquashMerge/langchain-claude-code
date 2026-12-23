@@ -375,7 +375,7 @@ async def call_model(
         session = scope.waiting.pop(talk[last].response_metadata.get(WAITING), None) if last >= 0 else None
         if session and (changed := session.changed(options, tools, history, results)):
             log.info("starting Claude Code again: %s changed", changed)
-            await asyncio.wait([session.stop()])
+            session.stop()
             session = None
         if scope.ended:
             raise ClaudeCodeError(ENDED)
