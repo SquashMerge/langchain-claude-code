@@ -49,7 +49,6 @@ CHOICES = (
     "task_budget", "disallowed_tools", "cwd", "cli_path", "max_buffer_size", "stderr", "debug_stderr", "client_app",
 )
 ENDED = "the agent run that this model call belongs to has ended"
-LOST = "Claude Code went on without all tool results"
 USER = "The user writes:\n"
 REPLAY = "The conversation so far, one JSON object per line:\n"
 FORMAT = """
@@ -291,8 +290,9 @@ class _Session:
         return ", ".join(name for name, unchanged in same.items() if not unchanged)
 
     def check_results(self) -> None:
-        if self.due - self.started:  # nobody waits for the results of these calls
-            raise ClaudeCodeError(LOST)
+        # Claude Code did not start a call, or gave it up before its result came.
+        if any(call_id not in self.started or self.result(call_id).cancelled() for call_id in self.due):
+            raise ClaudeCodeError("Claude Code went on without all tool results")
 
     async def answer(self) -> tuple[AIMessage, sdk.ResultMessage | None]:
         """Read until the model wants tools to run or has finished."""
@@ -407,14 +407,12 @@ async def call_model(
             notes = [message for message in tail if isinstance(message, HumanMessage)]
             if added := options.system_prompt[len(session.options.system_prompt):].strip():
                 notes.insert(0, SystemMessage(added))
-            # If the process is gone, answer() finds the reason before anything that is added here.
+            # If the process is gone, answer() says why.
             with contextlib.suppress(sdk.CLIConnectionError):
                 if notes:
                     await session.client.query("\n".join(map(_line, notes)))  # read together with the results
             for call_id in session.due:
-                if session.result(call_id).cancelled():
-                    session.items.put_nowait(ClaudeCodeError(LOST))
-                else:
+                if not session.result(call_id).cancelled():
                     session.result(call_id).set_result(results[call_id])
         answer, result = await session.answer()
         if answer.tool_calls and scope.lasting:

@@ -392,19 +392,26 @@ def test_a_process_that_dies_while_its_tool_runs_says_so(cli, notes):
     assert isinstance(caught.value.__cause__, sdk.ProcessError)
 
 
-def test_a_call_that_claude_code_gives_up_fails_the_run(cli):
-    cli.script(lambda body: [use("look", {"word": "ab"}), use("look", {"word": "cd"})])
+@pytest.mark.parametrize("words", [["ab"], ["ab", "cd", "ef", "gh"]])
+@pytest.mark.parametrize("answered", [False, True])  # has Claude Code gone on before the results come?
+def test_a_call_that_claude_code_gives_up_fails_the_run(cli, monkeypatch, words, answered):
+    monkeypatch.setitem(hand_back.ENVIRONMENT, "MCP_TOOL_TIMEOUT", "1500")
+    api = cli.script(lambda body: [text("done")] if results(body) else [use("look", {"word": word}) for word in words])
 
     async def call():
         bound = model().bind_tools([look])
         async with hand_back_scope() as scope:
             answer = await bound.ainvoke("hi")
             [session] = scope.sessions
-            session.result(answer.tool_calls[0]["id"]).cancel()  # the SDK does so if Claude Code asks for it
+            while len(api.requests) < 2 if answered else not session.result(answer.tool_calls[0]["id"]).cancelled():
+                await asyncio.sleep(0.01)
             given = [ToolMessage("x", tool_call_id=call["id"]) for call in answer.tool_calls]
             await asyncio.wait_for(bound.ainvoke([HumanMessage("hi"), answer, *given]), 20)
     with pytest.raises(ClaudeCodeError, match="without all tool results"):
         asyncio.run(call())
+    # The others still wait, so they get their results.
+    arrived = [result == "x" for result in results(api.requests[1]).values()]
+    assert arrived == [not answered and word != "ab" for word in words]
 
 
 def test_a_process_that_ends_without_an_answer_fails_the_call(cli, monkeypatch):
@@ -1042,7 +1049,7 @@ def test_options_of_the_caller_bring_in_nothing_else(cli, tmp_path):
         "agents": {"PLANTED": sdk.AgentDefinition(description="PLANTED", prompt="PLANTED")}, "tools": ["Bash"],
         "allowed_tools": ["Bash"], "mcp_servers": {"PLANTED": {"command": "true"}}, "strict_mcp_config": False,
         "permission_mode": "bypassPermissions", "verbatim_prompts": False,
-        "resume": "00000000-0000-4000-8000-000000000000", "continue_conversation": True, "fork_session": True,
+        "user": "nobody", "resume": "00000000-0000-4000-8000-000000000000", "continue_conversation": True, "fork_session": True,
     }
     api = cli.script(lambda body: [text("done")])
     assert asyncio.run(model().bind_tools([look]).bind(**given).ainvoke("hi")).content == "done"
