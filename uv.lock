@@ -1124,11 +1124,12 @@ wheels = [
 
 [[package]]
 name = "langchain-claude-code-mimir"
-version = "0.1.6"
+version = "0.1.7"
 source = { editable = "." }
 dependencies = [
     { name = "claude-agent-sdk" },
     { name = "langchain-core" },
+    { name = "mcp" },
 ]
 
 [package.optional-dependencies]
@@ -1146,13 +1147,14 @@ examples = [
 
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", specifier = ">=0.2.110,<0.3" },
+    { name = "claude-agent-sdk", specifier = ">=0.2.166,<0.3" },
     { name = "ddgs", marker = "extra == 'examples'", specifier = ">=9.9.2" },
     { name = "deepagents", marker = "extra == 'examples'", specifier = ">=0.2.8" },
     { name = "langchain", marker = "extra == 'examples'", specifier = ">=1.1.0" },
     { name = "langchain-community", marker = "extra == 'examples'", specifier = ">=0.4.1" },
     { name = "langchain-core", specifier = ">=1.1,<2" },
     { name = "langgraph", marker = "extra == 'dev'", specifier = ">=0.2" },
+    { name = "mcp", specifier = ">=1.23,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
 ]

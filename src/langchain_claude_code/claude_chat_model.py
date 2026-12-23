@@ -345,6 +345,8 @@ class ClaudeCodeChatModel(BaseChatModel):
             "permission_mode": self.permission_mode,
             "allowed_tools": normalize_tools(list(self.allowed_tools)),
             "disallowed_tools": normalize_tools(list(self.disallowed_tools)),
+            # Otherwise "@/path" anywhere in a prompt makes Claude Code read that file.
+            "verbatim_prompts": True,
         }
 
         if self.fallback_model:
@@ -895,22 +897,10 @@ class ClaudeCodeChatModel(BaseChatModel):
         schema: dict[str, Any],
     ) -> Callable[..., Any]:
         """Wrap LangChain tool as SDK tool function."""
-        props = schema.get("properties", {})
-        type_map = {
-            "string": str,
-            "integer": int,
-            "number": float,
-            "boolean": bool,
-            "array": list,
-            "object": dict,
-        }
+        # The SDK takes a full JSON schema, which keeps optional arguments optional.
+        schema = {"type": "object", "properties": {}, **schema}
 
-        param_types = {}
-        for name, prop in props.items():
-            json_type = prop.get("type", "string")
-            param_types[name] = type_map.get(json_type, str)
-
-        @sdk_tool(tool.name, tool.description or "", param_types)
+        @sdk_tool(tool.name, tool.description or "", schema)
         async def wrapped_tool(args: dict[str, Any]) -> dict[str, Any]:
             try:
                 # Call through the public Runnable API. ``ainvoke`` validates
