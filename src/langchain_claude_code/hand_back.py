@@ -43,6 +43,11 @@ ENVIRONMENT = {
     "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "1000000",  # do not cut the description of a tool
     "CLAUDE_CODE_PLUGIN_DIRS": "",  # no plugins
 }
+# What a caller may choose. Others could bring in hooks, plugins, settings, folders or a saved conversation.
+CHOICES = (
+    "model", "fallback_model", "thinking", "max_thinking_tokens", "effort", "betas", "max_turns", "max_budget_usd",
+    "task_budget", "disallowed_tools", "cwd", "cli_path", "user", "max_buffer_size", "stderr", "debug_stderr", "client_app",
+)
 ENDED = "the agent run that this model call belongs to has ended"
 USER = "The user writes:\n"
 REPLAY = "The conversation so far, one JSON object per line:\n"
@@ -282,6 +287,10 @@ class _Session:
         }
         return ", ".join(name for name, unchanged in same.items() if not unchanged)
 
+    def check_results(self) -> None:
+        if self.due - self.started:  # nobody waits for the results of these calls
+            raise ClaudeCodeError("Claude Code went on without all tool results")
+
     async def answer(self) -> tuple[AIMessage, sdk.ResultMessage | None]:
         """Read until the model wants tools to run or has finished."""
         texts: list[str] = []
@@ -306,12 +315,11 @@ class _Session:
                 case str():
                     self.started.add(item)
                 case sdk.StreamEvent(event={"type": "message_start", "message": message}):
-                    if self.due - self.started:
-                        raise ClaudeCodeError("Claude Code went on without all tool results")
+                    self.check_results()
                     self.due, streaming, model = set(), True, message.get("model")
                     usages.append(dict(message.get("usage") or {}))
-                case sdk.StreamEvent(event={"type": "message_delta", "delta": dict(delta), "usage": dict(usage)}):
-                    usages[-1].update({key: value for key, value in usage.items() if value is not None})
+                case sdk.StreamEvent(event={"type": "message_delta", "delta": dict(delta)} as event):
+                    usages[-1].update({key: value for key, value in (event.get("usage") or {}).items() if value is not None})
                     if delta.get("stop_reason") == "refusal":
                         calls.clear()  # Claude Code drops them too, and goes on by itself
                 case sdk.StreamEvent(event={"type": "message_stop"}):
@@ -337,8 +345,12 @@ class _Session:
                 case sdk.ResultMessage(is_error=True):
                     reason = item.result or "; ".join(item.errors or []) or item.subtype
                     full = re.search("prompt is too long|context window limit", reason, re.IGNORECASE)
-                    raise (ClaudeCodeContextError if full else ClaudeCodeError)(reason, item.api_error_status, resets_at)
+                    status = item.api_error_status
+                    raise (ClaudeCodeContextError if full else ClaudeCodeError)(
+                        reason, status, resets_at if status == 429 else None,
+                    )
                 case sdk.ResultMessage():
+                    self.check_results()
                     result = item
         info: dict[str, Any] = {"finish_reason": "tool_calls", "model_name": model}
         if refused:
@@ -365,13 +377,13 @@ async def call_model(
         system = [_text(message) for message in messages if isinstance(message, SystemMessage)]
         talk = [message for message in messages if not isinstance(message, SystemMessage)]
         history = "\n".join(map(_line, talk))
-        options = replace(
-            options, system_prompt="\n\n".join(filter(None, [options.system_prompt, *system])),
+        options = sdk.ClaudeAgentOptions(
+            **{name: getattr(options, name) for name in CHOICES}, env={**options.env, **ENVIRONMENT},
+            system_prompt="\n\n".join(filter(None, [options.system_prompt, *system])),
             # Offer the caller's tools only: no built-ins, nothing from settings files.
             tools=[], allowed_tools=[PREFIX + tool.name for tool in tools], permission_mode="dontAsk",
-            setting_sources=[], strict_mcp_config=True,
-            verbatim_prompts=True, include_partial_messages=True, env={**options.env, **ENVIRONMENT},
-            extra_args={**options.extra_args, "no-session-persistence": None},  # do not save the conversation
+            setting_sources=[], strict_mcp_config=True, verbatim_prompts=True, include_partial_messages=True,
+            extra_args={"no-session-persistence": None},  # do not save the conversation
         )
         last = max((i for i, message in enumerate(talk) if isinstance(message, AIMessage)), default=-1)
         tail = talk[last + 1:]

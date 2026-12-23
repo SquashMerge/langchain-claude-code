@@ -138,8 +138,14 @@ error. `define_tools(tools)` tells you which tools cannot be offered, and why.
 
 What is different in this mode:
 
-- Only bound tools are offered. Built-in tools, settings files, `CLAUDE.md`, memory, hooks and
-  other MCP servers are off, and `permission_mode` and `allowed_tools` have no effect.
+- Only bound tools are offered, and none with `tool_choice="none"`. Built-in tools, settings
+  files, `CLAUDE.md`, memory, hooks, plugins and other MCP servers are off.
+- Of the options of `ClaudeAgentOptions`, a caller can set `model`, `fallback_model`,
+  `system_prompt`, `thinking`, `max_thinking_tokens`, `effort`, `betas`, `max_turns`,
+  `max_budget_usd`, `task_budget`, `disallowed_tools`, `cwd`, `cli_path`, `env`, `user`,
+  `max_buffer_size`, `stderr`, `debug_stderr` and `client_app`. All others are ignored, for
+  example `hooks`, `plugins`, `settings`, `skills`, `agents`, `add_dirs`, `resume`, `extra_args`,
+  `permission_mode` and `allowed_tools`.
 - Each step arrives as one whole message; there is no partial text while the model writes.
 - The model reads the result of a failed tool as text that begins with "The tool call failed:".
 - `usage_metadata` counts each step once. `total_cost_usd` comes only with the final answer and

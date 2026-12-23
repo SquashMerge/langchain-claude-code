@@ -85,11 +85,12 @@ class FakeApi:
                               "cache_creation_input_tokens": 3, "output_tokens": 1},
                 })
                 reason = "tool_use" if any(block["type"] == "tool_use" for block in blocks) else "end_turn"
+                last = {"usage": {"input_tokens": None, "output_tokens": 7}}
                 for index, block in enumerate(blocks):
                     if block["type"] == "break off":
                         return
                     if block["type"] == "stop":
-                        reason = block["reason"]
+                        reason, last = block["reason"], block.get("last", last)
                         break
                     if block["type"] == "overloaded":
                         return self.event("error", error={"type": "overloaded_error", "message": "Overloaded"})
@@ -102,7 +103,7 @@ class FakeApi:
                     self.event("content_block_start", index=index, content_block=start)
                     self.event("content_block_delta", index=index, delta=delta)
                     self.event("content_block_stop", index=index)
-                self.event("message_delta", delta={"stop_reason": reason, "stop_sequence": None}, usage={"input_tokens": None, "output_tokens": 7})
+                self.event("message_delta", delta={"stop_reason": reason, "stop_sequence": None}, **last)
                 self.event("message_stop")
 
             def event(self, kind, **data):

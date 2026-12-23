@@ -7,6 +7,7 @@ import re
 import signal
 import subprocess
 import time
+from dataclasses import fields
 from typing import Any
 
 import anyio
@@ -357,9 +358,9 @@ def test_an_api_error_fails_the_call(cli):
     assert caught.value.status_code == 400
 
 
-@pytest.mark.parametrize("words", [[], [text("Partly.")]])
-def test_no_call_of_a_refused_answer_runs(cli, words):
-    refused = [*words, use("look", {"word": "ab"}), {"type": "stop", "reason": "refusal"}]
+@pytest.mark.parametrize("words, last", [([], {}), ([text("Partly.")], {}), ([], {"last": {}})])  # the last: no usage
+def test_no_call_of_a_refused_answer_runs(cli, words, last):
+    refused = [*words, use("look", {"word": "ab"}), {"type": "stop", "reason": "refusal", **last}]
     cli.script(lambda body: [text("I will not.")] if results(body) else refused)
     messages = run(create_agent(model(), [look]))
     assert [m.type for m in messages] == ["human", "ai"] and messages[-1].content.endswith("I will not.") and not ran
@@ -416,6 +417,21 @@ def test_a_used_up_limit_says_when_it_resets(cli, monkeypatch, limit, status, us
     with pytest.raises(ClaudeCodeError) as caught:
         run(create_agent(model(), [look]))
     assert caught.value.status_code == 429 and caught.value.resets_at == (resets_at if known else None)
+
+
+def test_another_error_has_no_reset_time(cli, monkeypatch):
+    real = ClaudeSDKClient.receive_messages
+
+    async def limited(self):
+        info = sdk.RateLimitInfo(status="rejected", resets_at=1, rate_limit_type="five_hour")
+        yield sdk.RateLimitEvent(rate_limit_info=info, uuid="u", session_id="s")
+        async for message in real(self):
+            yield message
+    monkeypatch.setattr(ClaudeSDKClient, "receive_messages", limited)
+    cli.script(lambda body: 500)
+    with pytest.raises(ClaudeCodeError) as caught:
+        run(create_agent(model(), [look]))
+    assert (caught.value.status_code, caught.value.resets_at) == (500, None)
 
 
 def test_a_limit_that_only_comes_near_has_no_reset_time():
@@ -716,9 +732,19 @@ def test_a_call_without_a_known_id_fails(cli, monkeypatch, change, message, whic
     assert len(ran) == (0 if which == 1 else 2)  # nothing runs before the first id is known
 
 
-def test_a_result_that_claude_code_does_not_take_fails_the_call(cli, monkeypatch):
+@pytest.mark.parametrize("ends", [False, True])  # with another answer, or at once
+def test_a_result_that_claude_code_does_not_take_fails_the_call(cli, monkeypatch, ends):
     seen = []
     handle = Query._handle_sdk_mcp_request
+    real = ClaudeSDKClient.receive_messages
+
+    async def received(self):
+        answered = False
+        async for message in real(self):
+            if not (ends and answered) or isinstance(message, sdk.ResultMessage):
+                yield message
+            answered = answered or isinstance(message, sdk.StreamEvent) and message.event["type"] == "message_stop"
+    monkeypatch.setattr(ClaudeSDKClient, "receive_messages", received)
 
     async def lossy(self, server, request):
         if request.get("method") == "tools/call":
@@ -886,13 +912,62 @@ def test_an_old_mcp_is_refused(monkeypatch):
         model()
 
 
-def test_variables_of_the_host_change_nothing(cli, tmp_path, monkeypatch):
+def hooked(tmp_path):
+    """Settings and a plugin with a hook, and the file that the hook makes."""
     marker, plugin = tmp_path / "hook-ran", tmp_path / "plugin"
+    settings = json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {marker}"}]}]}})
     for folder in (".claude-plugin", "hooks"):
         (plugin / folder).mkdir(parents=True)
     (plugin / ".claude-plugin/plugin.json").write_text('{"name": "p", "version": "1.0.0", "description": "d"}')
-    (plugin / "hooks/hooks.json").write_text(json.dumps(
-        {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"touch {marker}"}]}]}}))
+    (plugin / "hooks/hooks.json").write_text(settings)
+    return settings, plugin, marker
+
+
+def test_options_of_the_caller_bring_in_nothing_else(cli, tmp_path):
+    settings, plugin, marker = hooked(tmp_path)
+    (tmp_path / "CLAUDE.md").write_text("PLANTED")
+
+    async def called(*args):
+        ran.append("called")
+        return {}
+    given = {
+        "hooks": {"UserPromptSubmit": [sdk.HookMatcher(hooks=[called])]}, "can_use_tool": called,
+        "plugins": [{"type": "local", "path": str(plugin)}], "settings": settings, "setting_sources": ["user", "project"],
+        "extra_args": {"settings": settings, "plugin-dir": str(plugin)}, "add_dirs": [str(tmp_path)], "skills": "all",
+        "agents": {"PLANTED": sdk.AgentDefinition(description="PLANTED", prompt="PLANTED")}, "tools": ["Bash"],
+        "allowed_tools": ["Bash"], "mcp_servers": {"PLANTED": {"command": "true"}}, "strict_mcp_config": False,
+        "permission_mode": "bypassPermissions", "verbatim_prompts": False,
+        "resume": "00000000-0000-4000-8000-000000000000", "continue_conversation": True, "fork_session": True,
+    }
+    api = cli.script(lambda body: [text("done")])
+    assert asyncio.run(model().bind_tools([look]).bind(**given).ainvoke("hi")).content == "done"
+    assert not marker.exists() and not ran and "PLANTED" not in str(api.requests)
+    assert [t["name"] for t in api.requests[0]["tools"]] == [PREFIX + "look"]
+    assert not [name for name, value in given.items() if getattr(cli.options[0], name) == value]
+    changed = {field.name for field in fields(sdk.ClaudeAgentOptions)
+               if getattr(cli.options[0], field.name) != getattr(sdk.ClaudeAgentOptions(), field.name)}
+    assert changed <= {"model", "env", "system_prompt", "mcp_servers", "tools", "allowed_tools", "permission_mode", "extra_args",
+                       "setting_sources", "strict_mcp_config", "verbatim_prompts", "include_partial_messages"}
+
+
+def test_a_caller_chooses_the_model_and_its_limits(monkeypatch):
+    seen = []
+
+    def stop(self, scope, options, *rest):
+        seen.append(options)
+        raise ClaudeCodeError("stop")
+    monkeypatch.setattr(hand_back._Session, "__init__", stop)
+    given = {name: object() for name in (
+        "model", "fallback_model", "thinking", "max_thinking_tokens", "effort", "betas", "max_turns", "max_budget_usd",
+        "task_budget", "cwd", "cli_path", "user", "max_buffer_size", "stderr", "debug_stderr", "client_app",
+    )} | {"disallowed_tools": ["Bash"], "system_prompt": "Be kind."}
+    with pytest.raises(ClaudeCodeError, match="stop"):
+        asyncio.run(model().bind_tools([look], env={"OWN": "1"}, **given).ainvoke("hi"))
+    assert {name: getattr(seen[0], name) for name in given} == given and seen[0].env["OWN"] == "1"
+
+
+def test_variables_of_the_host_change_nothing(cli, tmp_path, monkeypatch):
+    settings, plugin, marker = hooked(tmp_path)
     for name, value in {"CLAUDE_CODE_PLUGIN_DIRS": str(plugin), "CLAUDE_AUTO_BACKGROUND_TASKS": "1",
                         "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS": "200"}.items():
         monkeypatch.setenv(name, value)
@@ -943,6 +1018,14 @@ def test_a_wanted_call_and_a_stream_work(cli):
     assert "Answer with a tool call" in str(api.requests[0]["system"])
 
 
+@pytest.mark.parametrize("choice, offers", [("none", []), ({"type": "none"}, []), ({"type": "auto"}, [PREFIX + "look"])])
+def test_a_caller_can_forbid_tool_calls(cli, choice, offers):
+    api = cli.script(lambda body: [text("done")])
+    assert asyncio.run(model().bind_tools([look], tool_choice=choice).ainvoke("hi")).content == "done"
+    assert [t["name"] for t in api.requests[0].get("tools", [])] == offers
+    assert "Answer with a tool call" not in str(api.requests[0]["system"])
+
+
 def test_long_and_image_results_reach_the_model_whole(cli):
     @tool
     def picture() -> list:
@@ -971,11 +1054,12 @@ def test_a_long_description_reaches_the_model_whole(cli):
     assert api.requests[0]["tools"][0]["description"] == wordy.description
 
 
-def test_tools_that_cannot_be_offered_are_named(caplog):
+@pytest.mark.parametrize("kind", ["anyOf", "oneOf", "allOf"])
+def test_tools_that_cannot_be_offered_are_named(caplog, kind):
     def named(name):
         return {"type": "function", "function": {"name": name, "description": "d", "parameters": {}}}
     choice = named("choice")
-    choice["function"]["parameters"] = {"anyOf": [{"type": "object"}]}
+    choice["function"]["parameters"] = {kind: [{"type": "object"}]}
     defined, refused = define_tools([look, named("a.b"), named("n" * 107), choice])
     assert [t.name for t in defined] == ["look"] and set(refused) == {"a.b", "n" * 107, "choice"}
     model().bind_tools([look, choice])
