@@ -3,6 +3,8 @@
 import asyncio
 import os
 import stat
+import subprocess
+import sys
 
 import pytest
 from claude_agent_sdk import ResultMessage
@@ -79,6 +81,17 @@ def test_the_prompt_is_passed_in_a_private_file(prompt, stream):
     assert seen["mode"] == 0o600
     assert seen["present_during_session"]
     assert not os.path.exists(seen["path"])
+
+
+def test_the_file_is_utf_8_whatever_the_locale():
+    code = """if True:
+        from langchain_claude_code.claude_chat_model import ClaudeAgentOptions, _system_prompt_transport
+        options = ClaudeAgentOptions(system_prompt="caf\\xe9 \\u2026")
+        with _system_prompt_transport(options), open(options.system_prompt["path"], "rb") as file:
+            print(ascii(file.read().decode("utf-8")))"""
+    plain = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+    done = subprocess.run([sys.executable, "-c", code], env=plain, capture_output=True, text=True)
+    assert done.stdout.strip() == ascii("caf\xe9 \u2026"), done.stderr
 
 
 @pytest.mark.parametrize("stream", [False, True])

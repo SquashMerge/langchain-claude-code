@@ -217,7 +217,7 @@ def _system_prompt_transport(options: ClaudeAgentOptions) -> Iterator[None]:
     descriptor, path = tempfile.mkstemp(prefix="claude-system-prompt-", suffix=".txt")
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(os.fsencode(prompt))
+            handle.write(prompt.encode("utf-8", "surrogateescape"))  # whatever the locale is
         options.system_prompt = {"type": "file", "path": path}
         yield
     finally:
@@ -685,10 +685,13 @@ class ClaudeCodeChatModel(BaseChatModel):
         """Async generation - primary implementation."""
         config = kwargs.pop("_config", None)
         if self.hand_back_tools:
-            if kwargs.pop("tool_choice", None) not in (None, "auto", "none"):
+            choice = kwargs.pop("tool_choice", None)
+            choice = choice.get("type") if isinstance(choice, dict) else choice
+            if choice not in (None, "auto", "none"):
                 messages = [*messages, LCSystemMessage("Answer with a tool call, not with text.")]
             answer, result = await hand_back.call_model(
-                messages, self._build_options(**kwargs), self._handed_tools, _system_prompt_transport
+                messages, self._build_options(**kwargs), [] if choice == "none" else self._handed_tools,
+                _system_prompt_transport,
             )
             # LangChain's summarization reads the usage only if this names the same provider.
             answer.response_metadata["model_provider"] = self._get_ls_params().get("ls_provider")
